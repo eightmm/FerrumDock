@@ -358,12 +358,27 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(summary["gate_passed"])
         self.assertIn("Sustained memory", ops.markdown(summary))
 
-    def native_receipts(self, data, history, drain):
+    def native_receipts(self, data, history, drain, **extra):
         screen = data["rows"][0]["screen"]
         path = self.root / screen["out_dir"] / "batch_manifest.json"
         batch = json.loads(path.read_text(encoding="utf-8"))
-        batch.update(scheduler_wave_history=history, scheduler_drain_max=drain)
+        for key in ("scheduler_wave_samples", "scheduler_drain_samples", "ready_wait_attempts",
+                    "max_ready_wait_ms", "verified_tasks_reused", "managed_host_charge_peak_bytes",
+                    "stage_profile_ms", "stage_timing_ms", "total_ms"):
+            batch.pop(key, None)
+        batch.update(self.envelope(history, drain, **extra))
         screen["batch_manifest_sha256"] = emit(path, batch)
+
+    @staticmethod
+    def envelope(history, drain, **extra):
+        # Totals a native run would report when every sample is retained.
+        exits = [s for s in history if s["phase"] == "exit"]
+        attempts = sum(s["ready_wait_attempts"] or 0 for s in exits)
+        waits = [s["max_ready_wait_ms_so_far"] for s in exits if s["max_ready_wait_ms_so_far"] is not None]
+        return dict(dict(scheduler_wave_interval_tasks=256, scheduler_wave_samples=len(history) - len(exits),
+                         scheduler_wave_history=history, scheduler_drain_samples=len(exits),
+                         scheduler_drain_max=drain, ready_wait_attempts=attempts,
+                         max_ready_wait_ms=max(waits, default=None) if attempts else None), **extra)
 
     @staticmethod
     def wave_sample(phase, terminal, **overrides):
@@ -372,7 +387,10 @@ class EvidenceTest(unittest.TestCase):
             ("unfinished", "ready", "running_batches", "occupied_slots", "grid_pins", "pending_loads",
              "work_bytes", "idle_workspace_charge_bytes", "host_items", "host_bytes", "staging_bytes",
              "output_items", "output_bytes"), 0)
-        sample.update(phase=phase, terminal=terminal, **overrides)
+        sample.update(phase=phase, terminal=terminal, device_ordinal=0, grid_charge_bytes=16,
+                      owner_elapsed_ms=15.0, ready_wait_attempts=terminal,
+                      max_ready_wait_ms_so_far=5.0 if terminal else None)
+        sample.update(overrides)
         return sample
 
     def test_sustained_native_wave_history(self):
@@ -380,21 +398,29 @@ class EvidenceTest(unittest.TestCase):
         sample = self.wave_sample
         drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
                                  "pending_loads", "work_bytes"), 0)
-        live = sample("live", 1, unfinished=2, host_items=2)
-        later = sample("live", 2, unfinished=1)
+        # Three-task runs never cross the native 256-task interval: no live samples.
+        live = sample("live", 256, unfinished=2, host_items=2)
+        later = sample("live", 512, unfinished=1)
         exit_sample = sample("exit", 3)
-        # Exit-only short run, merged owners/windows whose counts restart, and no samples.
-        for history in ([exit_sample], [live, sample("exit", 2), live, sample("exit", 1)], []):
-            self.native_receipts(data, history, drained if history else None)
+        # Exit-only short run and merged owners/windows whose counts restart.
+        for history in ([exit_sample], [sample("exit", 2), sample("exit", 1)]):
+            self.native_receipts(data, history, drained)
             with self.subTest(valid=history):
                 self.assertTrue(self.validate(data, "sustained")["gate_passed"])
+        # A long run with live samples, merged with an owner whose counts restart.
+        batch = self.envelope([live, sample("exit", 258), live, sample("exit", 258)], drained)
+        ops.validate_native_waves(batch, 516, {0})
         for history, error in (
-            ([live, live, exit_sample], "duplicate or decreasing"),
-            ([later, live, exit_sample], "duplicate or decreasing"),
+            ([live, live, sample("exit", 600)], "duplicate or decreasing"),
+            ([later, live, sample("exit", 600)], "duplicate or decreasing"),
             ([later, sample("exit", 1)], "duplicate or decreasing"),
-            ([sample("exit", 4)], "exceeds planned tasks"),
-            ([live], "does not end with an exit"),
-            ([exit_sample, live], "does not end with an exit"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                ops.validate_native_waves(self.envelope(history, drained), 600, {0})
+        for history, error in (
+            ([sample("exit", 4)], "exceeds scheduled tasks"),
+            ([sample("live", 1, unfinished=2, host_items=2)], "does not end with an exit"),
+            ([exit_sample, sample("live", 1, unfinished=2, host_items=2)], "does not end with an exit"),
             ([sample("other", 3)], "phase"),
             ([sample("exit", 3, host_items=1)], "did not drain"),
             ([sample("exit", 3, output_bytes=1)], "did not drain"),
@@ -407,6 +433,246 @@ class EvidenceTest(unittest.TestCase):
             self.native_receipts(data, [exit_sample], drain)
             with self.assertRaisesRegex(ValueError, "scheduler drain"):
                 self.validate(data, "sustained")
+
+    def test_sustained_native_wave_consistency_and_rolling_history(self):
+        data = self.sustained(tag="sustained-consistency")
+        sample = self.wave_sample
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        # Legitimate rolling history: older live and exit samples evicted, so retained counts
+        # are strictly smaller than scheduler_wave_samples / scheduler_drain_samples and planned.
+        rolling = [
+            sample("live", 256, unfinished=1, device_ordinal=0, owner_elapsed_ms=50.0,
+                   host_items=1, host_bytes=512, output_items=1, output_bytes=128,
+                   running_batches=1, occupied_slots=1, grid_pins=1, work_bytes=256,
+                   staging_bytes=128, ready_wait_attempts=1, max_ready_wait_ms_so_far=5.0),
+            sample("exit", 257, device_ordinal=0, owner_elapsed_ms=120.0,
+                   ready_wait_attempts=257, max_ready_wait_ms_so_far=9.0),
+        ] * 256
+        batch = self.envelope(rolling, drained, scheduler_wave_samples=300, scheduler_drain_samples=300,
+                              ready_wait_attempts=77100, max_ready_wait_ms=9.0, **self.profile())
+        ops.validate_native_waves(batch, 77100, {0}, wait_limit=20, wall_ms=2000, max_wave_wait=10)
+
+        # Drain/history/sample-count mismatches must be rejected.
+        exit_sample = sample("exit", 3, device_ordinal=0)
+        for history, drain, extra, error in (
+            ([exit_sample], None, {}, "scheduler_drain_max"),
+            ([], drained, {}, "scheduler_drain_max"),
+            ([exit_sample], drained, dict(scheduler_drain_samples=0), "scheduler_drain_samples"),
+            ([], None, dict(scheduler_drain_samples=1), "scheduler_drain_samples"),
+            ([sample("exit", 1), sample("exit", 2)], drained, dict(scheduler_drain_samples=1),
+             "scheduler_drain_samples"),
+            ([], None, dict(scheduler_wave_samples=2), "scheduler_wave_samples"),
+            ([sample("exit", 2), sample("exit", 2)], drained, {}, "exceeds scheduled"),
+            ([sample("exit", 2)], drained, dict(verified_tasks_reused=2), "exceeds"),
+            ([sample("exit", 3, device_ordinal=99)], drained, {}, "device_ordinal"),
+            ([sample("exit", 3, device_ordinal=None)], drained, {}, "device_ordinal"),
+            ([sample("exit", 3, owner_elapsed_ms=2500.0)], drained, {}, "owner_elapsed_ms"),
+            ([exit_sample], drained, dict(ready_wait_attempts=1, max_ready_wait_ms=25.0), "starvation"),
+            ([exit_sample], drained, dict(ready_wait_attempts=1, max_ready_wait_ms=15.0), "wave waits"),
+            ([exit_sample], drained, dict(ready_wait_attempts=0, max_ready_wait_ms=5.0), "ready_wait_attempts"),
+            ([exit_sample], drained, dict(ready_wait_attempts=2, max_ready_wait_ms=None), "max_ready_wait_ms"),
+            ([sample("exit", 3, ready_wait_attempts=None, max_ready_wait_ms_so_far=4.0)],
+             drained, {}, "ready_wait_attempts"),
+        ):
+            self.native_receipts(data, history, drain, **extra)
+            with self.subTest(error=error, history=history, extra=extra), self.assertRaisesRegex(ValueError, error):
+                self.validate(data, "sustained")
+
+        # Live-sample invariants, on a run long enough to cross the interval.
+        def running(unfinished=2, terminal=256, **counters):
+            return sample("live", terminal, unfinished=unfinished, **counters)
+
+        one_batch = dict(running_batches=1, occupied_slots=1, grid_pins=1)
+        for first, error, extra in (
+            (running(terminal=0), "positive terminal", {}),
+            (running(unfinished=0), "positive terminal", {}),
+            (running(terminal=299), "exceeds scheduled", {}),
+            (running(unfinished=-1), "unfinished", {}),
+            (running(host_items=True), "host_items", {}),
+            (running(unfinished=1, host_items=2), "host/output/ready", {}),
+            (running(host_items=1, ready=1, output_items=1), "host/output/ready", {}),
+            (running(host_items=1, host_bytes=64, staging_bytes=128, output_items=1, **one_batch),
+             "staging_bytes", {}),
+            (running(host_items=0, host_bytes=64), "leaked host credits", {}),
+            (running(output_items=0, output_bytes=64), "leaked output_bytes", {}),
+            (running(host_items=1, output_items=1, running_batches=1, grid_pins=1), "batch/slot/pin", {}),
+            (running(host_items=1, **one_batch), "batch/slot/pin", {}),
+            (running(host_items=1, work_bytes=64), "leaked work or staging", {}),
+            (running(host_items=1, host_bytes=8192), "managed_host_charge_peak_bytes", self.profile()),
+            (running(owner_elapsed_ms=200.0), "decreasing owner_elapsed_ms", {}),
+            (running(ready_wait_attempts=1, max_ready_wait_ms_so_far=25.0), "starvation", {}),
+            (running(max_ready_wait_ms_so_far=8.0), "decreasing max_ready_wait_ms_so_far",
+             dict(max_ready_wait_ms=9.0)),
+            (running(), "scheduler_wave_samples", dict(scheduler_wave_samples=0)),
+        ):
+            last = sample("exit", 300, max_ready_wait_ms_so_far=4.0 if "max_ready" in error else 5.0)
+            batch = self.envelope([first, last], drained, **extra)
+            with self.subTest(error=error, first=first), self.assertRaisesRegex(ValueError, error):
+                ops.validate_native_waves(batch, 300, {0}, wait_limit=20, wall_ms=2000)
+
+        # Multi-GPU segment cannot switch device_ordinal mid-segment; CPU cannot carry device_ordinal.
+        two_gpu = self.measured("sustained-2gpu", 2, kind="sustained", size=4)
+        two_gpu["limits"] = dict(host_rss_growth_bytes=30, vram_growth_bytes=30, max_ready_wait_ms=20)
+        two_gpu["waves"] = [
+            dict(wave=i + 1, planned_task_ids=[f"task-{i}"], terminal_task_ids=[f"task-{i}"],
+                 host_rss_bytes=1000 + i, gpu_high_water_bytes={"0": 2000 + i, "1": 2000 + i},
+                 max_ready_wait_ms=10, pending_tasks=0, outstanding_credits=0,
+                 outstanding_leases=0, tail_flushed=True) for i in range(4)
+        ]
+        two_data = self.evidence(2, [two_gpu])
+        switched = self.envelope([sample("live", 256, unfinished=1, device_ordinal=0),
+                                  sample("exit", 257, device_ordinal=1)], drained)
+        with self.assertRaisesRegex(ValueError, "device_ordinal changed"):
+            ops.validate_native_waves(switched, 257, {0, 1})
+        self.native_receipts(two_data, [sample("exit", 2), sample("exit", 2, device_ordinal=1)], drained)
+        self.assertTrue(self.validate(two_data, "sustained")["gate_passed"])
+
+        cpu = self.measured("sustained-cpu", 0, kind="sustained", size=3)
+        cpu["limits"] = dict(host_rss_growth_bytes=30, vram_growth_bytes=30, max_ready_wait_ms=20)
+        cpu["waves"] = [
+            dict(wave=i + 1, planned_task_ids=[f"task-{i}"], terminal_task_ids=[f"task-{i}"],
+                 host_rss_bytes=1000 + i, gpu_high_water_bytes={},
+                 max_ready_wait_ms=10, pending_tasks=0, outstanding_credits=0,
+                 outstanding_leases=0, tail_flushed=True) for i in range(3)
+        ]
+        cpu_data = self.evidence(0, [cpu])
+        self.native_receipts(cpu_data, [sample("exit", 3, device_ordinal=0)], drained)
+        with self.assertRaisesRegex(ValueError, "device_ordinal"):
+            self.validate(cpu_data, "sustained")
+
+    def test_native_interval_receipts_conserve_segment_and_retention_counts(self):
+        def sample(phase, terminal, unfinished=0):
+            return self.wave_sample(phase, terminal, unfinished=unfinished, device_ordinal=0,
+                                    grid_charge_bytes=16, owner_elapsed_ms=15,
+                                    ready_wait_attempts=terminal, max_ready_wait_ms_so_far=5.0)
+
+        drain = dict.fromkeys(('unfinished', 'running_batches', 'occupied_slots', 'grid_pins',
+                               'pending_loads', 'work_bytes'), 0)
+        live, end = sample('live', 256, 44), sample('exit', 300)
+        other = sample('exit', 100)
+        batch = dict(scheduler_wave_interval_tasks=256, scheduler_wave_samples=1,
+                     scheduler_drain_samples=2, scheduler_drain_max=drain,
+                     scheduler_wave_history=[live, end, other], ready_wait_attempts=400,
+                     max_ready_wait_ms=5.0)
+        ops.validate_native_waves(batch, 400, {0})
+        for drift in [dict(scheduler_wave_history=[end, other]),
+                      dict(scheduler_wave_history=[dict(live, unfinished=43), end, other]),
+                      dict(scheduler_wave_history=[dict(live, terminal=255, unfinished=45), end, other]),
+                      dict(scheduler_wave_history=[live, end, dict(other, terminal=99)]),
+                      dict(scheduler_wave_history=[live, end, dict(other, ready_wait_attempts=101)]),
+                      dict(scheduler_wave_samples=2), dict(scheduler_drain_samples=3),
+                      dict(ready_wait_attempts=401), dict(max_ready_wait_ms=6.0)]:
+            with self.subTest(drift=drift), self.assertRaises(ValueError):
+                ops.validate_native_waves({**batch, **drift}, 400, {0})
+        # Exactly the newest 512 samples survive; the first segment can start mid-wave.
+        rolled = dict(batch, scheduler_wave_history=[sample('live', 512, 1), sample('exit', 513)]
+                      + [other] * 510, scheduler_wave_samples=2, scheduler_drain_samples=511,
+                      ready_wait_attempts=51513)
+        ops.validate_native_waves(rolled, 51513, {0})
+
+    def test_native_envelope_omissions_rejected_and_unprofiled_accepted(self):
+        data = self.sustained()
+        self.assertTrue(self.validate(data, "sustained")["gate_passed"])
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        batch = self.envelope([self.wave_sample("exit", 3)], drained)
+        ops.validate_native_waves(batch, 3, {0})
+        for key in ops.SCHEDULER_FIELDS:
+            partial = {k: v for k, v in batch.items() if k != key}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"missing {key}"):
+                ops.validate_native_waves(partial, 3, {0})
+        for key in ops.WAVE_SAMPLE_FIELDS:
+            sample = self.wave_sample("exit", 3)
+            del sample[key]
+            with self.subTest(sample=key), self.assertRaisesRegex(ValueError, f"missing {key}"):
+                ops.validate_native_waves(dict(batch, scheduler_wave_history=[sample]), 3, {0})
+
+    def test_device_outage_leaves_unlaunched_tasks_outside_the_scheduler(self):
+        data = self.sustained()
+        row = self.measured("outage", 2, kind="sustained", size=4, failed=(1, 3))
+        row["limits"] = data["rows"][0]["limits"]
+        row["waves"] = [dict(data["rows"][0]["waves"][0], wave=i + 1,
+                             planned_task_ids=[f"task-{i}"], terminal_task_ids=[f"task-{i}"],
+                             gpu_high_water_bytes={"0": 2000, "1": 2000}) for i in range(4)]
+        data = self.evidence(2, [row])
+        path = self.root / "outage/batch_manifest.json"
+        batch = json.loads(path.read_text(encoding="utf-8"))
+        for task in batch["tasks"]:
+            if task["status"] == "failed":
+                task.update(failure_kind="device", attempts=0, total_evaluations=0)
+        emit(path, batch)
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        self.native_receipts(data, [self.wave_sample("exit", 2)], drained)
+        summary = self.validate(data, "sustained")
+        self.assertFalse(summary["gate_passed"])
+        self.assertEqual(summary["rows"][0]["failures"], {"task-1": "failed/device", "task-3": "failed/device"})
+
+        native = json.loads(path.read_text(encoding="utf-8"))
+        # Both devices unavailable: an empty but complete envelope.
+        empty = dict(native, **self.envelope([], None),
+                     tasks=[native["tasks"][1]] * 4,
+                     accounting=dict(native["accounting"], completed=0, failed=4))
+        ops.validate_native_waves(empty, 4, {0, 1})
+        # A launched device failure, a single-device run and a resume all remain scheduled.
+        launched = dict(native, tasks=[dict(task, attempts=1) for task in native["tasks"]])
+        for batch, gpu in ((launched, {0, 1}), (native, {0}), (dict(native, verified_tasks_reused=0), {0, 1})):
+            with self.subTest(gpu=gpu), self.assertRaisesRegex(ValueError, "inconsistent complete scheduler"):
+                ops.validate_native_waves(batch, 4, gpu)
+
+    def test_dispatch_attempts_cover_fresh_completions(self):
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        for reused, attempts, valid in ((0, 3, True), (0, 4, True), (0, 2, False), (0, 0, False),
+                                        (1, 2, True), (1, 1, False), (3, 0, True)):
+            history = [self.wave_sample("exit", 3 - reused, ready_wait_attempts=attempts,
+                                        max_ready_wait_ms_so_far=5.0 if attempts else None)]
+            batch = self.envelope(history, drained, accounting=dict(completed=3))
+            if reused:
+                batch["verified_tasks_reused"] = reused
+            with self.subTest(reused=reused, attempts=attempts):
+                if valid:
+                    ops.validate_native_waves(batch, 3, {0})
+                else:
+                    with self.assertRaisesRegex(ValueError, "below freshly completed"):
+                        ops.validate_native_waves(batch, 3, {0})
+
+    def test_rolled_history_bounds_evicted_exits_and_live_intervals(self):
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+        history = [self.wave_sample("exit", 2)] * 512
+        batch = self.envelope(history, drained, scheduler_drain_samples=600, ready_wait_attempts=1200)
+        # 512 retained exits of two tasks plus at least one task for each of 88 evicted exits.
+        ops.validate_native_waves(batch, 1112, {0})
+        with self.assertRaisesRegex(ValueError, "exit totals exceed scheduled"):
+            ops.validate_native_waves(batch, 1111, {0})
+        ops.validate_native_waves(dict(batch, scheduler_wave_samples=4), 1112, {0})
+        with self.assertRaisesRegex(ValueError, "exceed terminal intervals"):
+            ops.validate_native_waves(dict(batch, scheduler_wave_samples=5), 1112, {0})
+
+    def test_only_wave_samples_are_allowed_rounding(self):
+        drained = dict.fromkeys(("unfinished", "running_batches", "occupied_slots", "grid_pins",
+                                 "pending_loads", "work_bytes"), 0)
+
+        def check(top, **limits):
+            batch = self.envelope([self.wave_sample("exit", 3, owner_elapsed_ms=1.0)], drained,
+                                  max_ready_wait_ms=top)
+            ops.validate_native_waves(batch, 3, {0}, **limits)
+
+        # The sample prints 5.000.
+        check(5.0005)
+        check(4.9995)
+        check(4.9996, wait_limit=4.9996, wall_ms=4.9996, max_wave_wait=4.9996)
+        for top in (5.0006, 4.9993):
+            with self.subTest(top=top), self.assertRaisesRegex(ValueError, "max"):
+                check(top)
+        for key, error in (("wait_limit", "starvation"), ("wall_ms", "wall time"),
+                           ("max_wave_wait", "wave waits")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, error):
+                check(5.0001, **{key: 5.0})
+        with self.assertRaisesRegex(ValueError, "starvation"):
+            check(4.9993, wait_limit=4.9993)
 
     def test_sustained_drain_cannot_substitute_for_work(self):
         data = self.sustained()

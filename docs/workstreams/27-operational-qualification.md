@@ -197,9 +197,16 @@ auditable evidence when its producer and preserved original files are trusted.
 
 For sustained rows the validator also checks available native scheduler
 receipts in the hashed batch manifest. Drain maxima must be complete and zero.
-Live terminal counts increase within each retained owner/window segment;
-exit counts may tie the last live sample, then reset for the next segment.
-Exits must release work, slots, leases and credits; cached grid bytes may remain.
+If any scheduler field is present, require the complete native receipt. Each
+owner/window has a constant task count and live samples cross successive
+terminal intervals (bursts can skip intervals). An exit drains its segment;
+the next segment starts a new ledger and clock. Cross-check the newest 512
+samples against untrimmed live and drain counts, dispatch attempts, device
+ordinals, host and output credits, slot leases and maximum waits. Compare
+exit totals exactly when all exits survive, otherwise bound the retained
+counts. Exclude reused tasks and pre-dispatch multi-device outages from the
+scheduler total, not from the request or failure denominator. Exits must
+release work, slots, leases and credits; cached grid bytes may remain.
 Missing optional profiling history is not evidence of a clean native drain.
 
 The sustained gate compares first-to-peak and net RSS and VRAM growth across waves

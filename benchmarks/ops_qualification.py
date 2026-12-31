@@ -32,6 +32,15 @@ WAVE_EXIT_ZERO = (
     "unfinished", "ready", "running_batches", "occupied_slots", "grid_pins", "pending_loads",
     "work_bytes", "idle_workspace_charge_bytes", "host_items", "host_bytes", "staging_bytes",
     "output_items", "output_bytes")
+# Envelope written together by screen --profile-stages (write_batch_json and write_wave_history).
+SCHEDULER_FIELDS = (
+    "scheduler_wave_interval_tasks", "scheduler_wave_samples", "scheduler_wave_history",
+    "scheduler_drain_samples", "scheduler_drain_max", "ready_wait_attempts", "max_ready_wait_ms")
+WAVE_SAMPLE_FIELDS = WAVE_EXIT_ZERO + (
+    "phase", "device_ordinal", "terminal", "owner_elapsed_ms", "grid_charge_bytes",
+    "ready_wait_attempts", "max_ready_wait_ms_so_far")
+# Wave samples print milliseconds to three decimal places; the batch maximum is not rounded.
+SAMPLE_ROUNDING_MS = 0.000501
 
 
 def require(condition, message):
@@ -365,9 +374,7 @@ def audit_screen(root, row, host, ptx, request, tasks, gpu):
         check_identity(accounting[key], expected, f"native screen {key}")
     require(accounting["pipeline_drained"] is True and accounting["credits_released"] is True,
             "native screen pipeline did not drain or release credits")
-    if row['kind'] == 'sustained':
-        validate_native_waves(batch, len(tasks))
-    return counts, loads, failures, signatures, stage_profile(batch, len(gpu))
+    return counts, loads, failures, signatures, stage_profile(batch, len(gpu)), batch
 
 
 def validate_metrics(row, tasks, counts, gpu):
@@ -392,33 +399,230 @@ def validate_metrics(row, tasks, counts, gpu):
     }
 
 
-def validate_native_waves(batch, planned):
+def _check_interval_history(batch, history, scheduled):
+    """Native WaveHistory: one ledger per owner, retaining the last 512 samples."""
+    interval = integer(batch['scheduler_wave_interval_tasks'], 'wave interval', 1)
+    live = integer(batch['scheduler_wave_samples'], 'scheduler_wave_samples')
+    drains = integer(batch['scheduler_drain_samples'], 'scheduler_drain_samples')
+    require(len(history) == min(live + drains, 512), 'incorrect retained scheduler history length')
+    require(live <= scheduled // interval, 'scheduler_wave_samples exceed terminal intervals')
+    segment_size, last_bucket = None, 0
+    terminal_sum = attempts = exits = 0
+    waits = []
+    for sample in history:
+        size = sample['terminal'] + sample['unfinished']
+        require(segment_size in (None, size), 'scheduler segment task count changed')
+        if sample['phase'] == 'live':
+            bucket = sample['terminal'] // interval
+            require(bucket > last_bucket, 'live sample did not cross a terminal interval')
+            segment_size, last_bucket = size, bucket
+        else:
+            exits += 1
+            terminal_sum += size
+            attempts += sample['ready_wait_attempts']
+            if sample['max_ready_wait_ms_so_far'] is not None:
+                waits.append(sample['max_ready_wait_ms_so_far'])
+            segment_size, last_bucket = None, 0
+    # Every evicted exit drained an owner holding at least one task.
+    require(exits <= drains and terminal_sum + drains - exits <= scheduled,
+            'scheduler exit totals exceed scheduled tasks')
+    top = batch['ready_wait_attempts']
+    require(attempts <= top, 'exit attempts exceed total ready_wait_attempts')
+    # A lost live sample does not imply a lost exit. If every exit survived,
+    # the per-owner totals and maxima must still account for the entire run.
+    if exits == drains:
+        require(terminal_sum == scheduled and attempts == top, 'inconsistent complete scheduler totals')
+        if waits:
+            require(abs(max(waits) - number(batch['max_ready_wait_ms'], 'max_ready_wait_ms'))
+                    <= SAMPLE_ROUNDING_MS, 'inconsistent complete scheduler maximum wait')
+
+
+def _unlaunched_tasks(batch, gpu):
+    """Fresh multi-GPU tasks failed for an unavailable device; no scheduler ever held them."""
+    # screen writes verified_tasks_reused for every resume, which aborts instead of failing them.
+    if gpu is None or len(gpu) < 2 or "verified_tasks_reused" in batch:
+        return 0
+    return sum(task.get("status") == "failed" and task.get("failure_kind") == "device"
+               and integer(task.get("attempts"), "device failure attempts") == 0
+               for task in batch.get("tasks", ()))
+
+
+def validate_native_waves(batch, planned, gpu=None, *, wait_limit=None, wall_ms=None,
+                          max_wave_wait=None):
     """Check the scheduler receipts that screen --profile-stages adds, when present."""
+    reused = 0
+    if "verified_tasks_reused" in batch:
+        reused = integer(batch["verified_tasks_reused"], "verified_tasks_reused")
+        require(reused <= planned, "verified_tasks_reused exceeds planned tasks")
+    scheduled = planned - reused - _unlaunched_tasks(batch, gpu)
+    require(scheduled >= 0, "unlaunched device failures exceed planned tasks")
+    enveloped = any(key.startswith("scheduler_") for key in batch)
+    if enveloped:
+        for key in SCHEDULER_FIELDS:
+            require(key in batch, f"incomplete native scheduler envelope: missing {key}")
+    host_peak = None
+    if "managed_host_charge_peak_bytes" in batch:
+        host_peak = integer(batch["managed_host_charge_peak_bytes"], "managed_host_charge_peak_bytes")
+
     drain = batch.get("scheduler_drain_max")
     if drain is not None:
-        required = {'unfinished','running_batches','occupied_slots','grid_pins','pending_loads','work_bytes'}
-        require(required <= object_value(drain, 'scheduler drain').keys(), 'incomplete scheduler drain')
+        required = {"unfinished", "running_batches", "occupied_slots", "grid_pins", "pending_loads", "work_bytes"}
+        require(required <= object_value(drain, "scheduler drain").keys(), "incomplete scheduler drain")
         require(all(integer(value, "scheduler drain counter") == 0 for value in drain.values()),
                 "native scheduler drain is not empty")
+
+    history = array(batch["scheduler_wave_history"], "scheduler wave history") if enveloped else []
+    if history:
+        require(drain is not None, "scheduler wave history requires non-null scheduler_drain_max")
+    elif enveloped:
+        require(drain is None, "non-null scheduler_drain_max with empty scheduler_wave_history")
+
+    top_wait = None
+    has_attempts = "ready_wait_attempts" in batch
+    has_wait = "max_ready_wait_ms" in batch
+    top_attempts = integer(batch["ready_wait_attempts"], "ready_wait_attempts") if has_attempts else None
+    if has_wait and batch["max_ready_wait_ms"] is not None:
+        top_wait = number(batch["max_ready_wait_ms"], "native max_ready_wait_ms")
+        if has_attempts:
+            require(top_attempts > 0, "native max_ready_wait_ms present with zero ready_wait_attempts")
+        if wait_limit is not None:
+            require(top_wait <= wait_limit, "native max_ready_wait_ms exceeds ready queue starvation bound")
+        if wall_ms is not None:
+            require(top_wait <= wall_ms, "native max_ready_wait_ms exceeds run wall time")
+        if max_wave_wait is not None:
+            require(top_wait <= max_wave_wait,
+                    "native max_ready_wait_ms exceeds reported sustained wave waits")
+    elif has_attempts and top_attempts > 0 and has_wait:
+        require(False, "native max_ready_wait_ms is null with positive ready_wait_attempts")
+
     # Owners and task windows are concatenated: live samples, then that segment's exit.
     # Terminal counts restart after each exit. Retention may trim the oldest samples.
+    unset = object()
     previous = None
-    for sample in array(batch.get("scheduler_wave_history", []), "scheduler wave history"):
+    segment_device = unset
+    segment_elapsed = None
+    segment_attempts = None
+    segment_wait = None
+    live_count = 0
+    exit_count = 0
+    exit_terminal_total = 0
+
+    for sample in history:
         object_value(sample, "wave sample")
+        for key in WAVE_SAMPLE_FIELDS:
+            require(key in sample, f"incomplete native interval sample: missing {key}")
         phase = sample["phase"]
         require(phase in ("live", "exit"), "invalid wave sample phase")
         terminal = integer(sample["terminal"], "wave sample terminal count")
-        require(terminal <= planned, "wave sample terminal count exceeds planned tasks")
+        counters = {key: integer(sample[key], f"wave sample {key}") for key in WAVE_EXIT_ZERO}
+        unfinished = counters["unfinished"]
+        require(terminal <= scheduled and terminal + unfinished <= scheduled,
+                "wave sample terminal count exceeds scheduled tasks")
         require(previous is None or terminal > previous or (phase == "exit" and terminal == previous),
                 "duplicate or decreasing wave terminal checkpoint")
+        integer(sample["grid_charge_bytes"], "wave sample grid_charge_bytes")
+        if gpu is not None:
+            dev = sample["device_ordinal"]
+            if gpu:
+                require(integer(dev, "wave sample device_ordinal") in gpu,
+                        "wave sample device_ordinal is not a selected GPU")
+            else:
+                require(dev is None, "CPU wave sample carries a CUDA device_ordinal")
+            require(segment_device is unset or dev == segment_device,
+                    "wave sample device_ordinal changed within a segment")
+            segment_device = dev
+        elapsed = number(sample["owner_elapsed_ms"], "wave sample owner_elapsed_ms")
+        require(segment_elapsed is None or elapsed >= segment_elapsed,
+                "decreasing owner_elapsed_ms within wave segment")
+        if wall_ms is not None:
+            require(elapsed <= wall_ms + SAMPLE_ROUNDING_MS,
+                    "wave sample owner_elapsed_ms exceeds run wall time")
+        segment_elapsed = elapsed
+        s_attempts = integer(sample["ready_wait_attempts"], "wave sample ready_wait_attempts")
+        require(segment_attempts is None or s_attempts >= segment_attempts,
+                "decreasing ready_wait_attempts within wave segment")
+        segment_attempts = s_attempts
+        s_wait = sample["max_ready_wait_ms_so_far"]
+        if s_wait is None:
+            require(s_attempts == 0,
+                    "wave sample missing max_ready_wait_ms_so_far with positive ready_wait_attempts")
+        else:
+            s_wait = number(s_wait, "wave sample max_ready_wait_ms_so_far")
+            require(s_attempts > 0, "wave sample max_ready_wait_ms_so_far without ready_wait_attempts")
+            if wait_limit is not None:
+                require(s_wait <= wait_limit + SAMPLE_ROUNDING_MS,
+                        "native wave ready queue wait exceeds starvation bound")
+            if wall_ms is not None:
+                require(s_wait <= wall_ms + SAMPLE_ROUNDING_MS,
+                        "native wave ready queue wait exceeds run wall time")
+            if top_wait is not None:
+                require(s_wait <= top_wait + SAMPLE_ROUNDING_MS,
+                        "wave sample max_ready_wait_ms_so_far exceeds native max_ready_wait_ms")
+            require(segment_wait is None or s_wait >= segment_wait,
+                    "decreasing max_ready_wait_ms_so_far within wave segment")
+            segment_wait = s_wait
         if phase == "exit":
-            require(all(integer(sample[key], f"wave sample {key}") == 0 for key in WAVE_EXIT_ZERO),
+            require(all(value == 0 for value in counters.values()),
                     "exit wave sample did not drain all leases and credits")
-        previous = None if phase == "exit" else terminal
+            exit_count += 1
+            exit_terminal_total += terminal
+            previous = None
+            segment_device = unset
+            segment_elapsed = None
+            segment_attempts = None
+            segment_wait = None
+        else:
+            live_count += 1
+            require(terminal >= 1 and unfinished >= 1,
+                    "live wave sample must have positive terminal and unfinished counts")
+            host_items = counters["host_items"]
+            host_bytes = counters["host_bytes"]
+            staging_bytes = counters["staging_bytes"]
+            output_items = counters["output_items"]
+            output_bytes = counters["output_bytes"]
+            ready = counters["ready"]
+            running = counters["running_batches"]
+            slots = counters["occupied_slots"]
+            pins = counters["grid_pins"]
+            work_bytes = counters["work_bytes"]
+            require(host_items <= unfinished and ready + output_items <= host_items,
+                    "live wave sample host/output/ready item invariant violated")
+            require(staging_bytes <= host_bytes, "live wave sample staging_bytes exceeds host_bytes")
+            require(host_items > 0 or (host_bytes == 0 and ready == 0 and staging_bytes == 0),
+                    "live wave sample leaked host credits with zero host_items")
+            require(output_items > 0 or output_bytes == 0,
+                    "live wave sample leaked output_bytes with zero output_items")
+            require(running == slots == pins and running <= output_items,
+                    "live wave sample batch/slot/pin invariant violated")
+            require(running > 0 or (work_bytes == 0 and staging_bytes == 0),
+                    "live wave sample leaked work or staging bytes with zero running batches")
+            if host_peak is not None:
+                require(host_bytes <= host_peak,
+                        "live wave sample host_bytes exceeds managed_host_charge_peak_bytes")
+            previous = terminal
+
     require(previous is None, "scheduler wave history does not end with an exit sample")
+    require(exit_terminal_total <= scheduled, "scheduler wave exit terminal sum exceeds scheduled tasks")
+    if enveloped:
+        drain_samples = integer(batch["scheduler_drain_samples"], "scheduler_drain_samples")
+        if drain is None:
+            require(drain_samples == 0, "nonzero scheduler_drain_samples without scheduler_drain_max")
+        else:
+            require(drain_samples >= max(1, exit_count),
+                    "scheduler_drain_samples inconsistent with scheduler drain or exit waves")
+        wave_samples = integer(batch["scheduler_wave_samples"], "scheduler_wave_samples")
+        require(live_count <= wave_samples, "retained live wave samples exceed scheduler_wave_samples")
+        require(wave_samples == 0 or bool(history),
+                "nonzero scheduler_wave_samples with empty scheduler_wave_history")
+        _check_interval_history(batch, history, scheduled)
+        if "accounting" in batch:
+            # Each freshly completed task was dispatched at least once.
+            completed = integer(batch["accounting"]["completed"], "native screen completed")
+            require(top_attempts >= completed - reused,
+                    "ready_wait_attempts below freshly completed tasks")
 
 
-def validate_sustained(row, tasks, metrics, gpu):
+def validate_sustained(row, tasks, metrics, gpu, batch=None):
     limits = object_value(row["limits"], "sustained limits")
     rss_limit = integer(limits["host_rss_growth_bytes"], "host RSS growth limit")
     vram_limit = integer(limits["vram_growth_bytes"], "VRAM growth limit")
@@ -469,6 +673,10 @@ def validate_sustained(row, tasks, metrics, gpu):
     ]:
         require(max(series) - series[0] <= limit,
                 f"sustained {name} growth exceeds configured bound")
+    if batch is not None:
+        validate_native_waves(batch, len(tasks), gpu, wait_limit=wait_limit,
+                              wall_ms=metrics["wall_seconds"] * 1000,
+                              max_wave_wait=max(wave["max_ready_wait_ms"] for wave in summary))
     return {"limits": limits, "waves": summary}
 
 
@@ -493,7 +701,8 @@ def measured_row(root, row, host, ptx):
             number(device[key], key)
         gpu[ordinal] = device.copy()
     require(len(gpu) == width, "per-device telemetry does not match requested width")
-    counts, loads, failures, signatures, profile = audit_screen(root, row, host, ptx, request, tasks, gpu)
+    counts, loads, failures, signatures, profile, batch = audit_screen(
+        root, row, host, ptx, request, tasks, gpu)
     for ordinal, device in gpu.items():
         device["completed"] = loads[ordinal]
     metrics = validate_metrics(row, tasks, counts, gpu)
@@ -507,7 +716,7 @@ def measured_row(root, row, host, ptx):
     if profile is not None:
         result["stage_profile"] = profile
     if row["kind"] == "sustained":
-        result["sustained"] = validate_sustained(row, tasks, metrics, gpu)
+        result["sustained"] = validate_sustained(row, tasks, metrics, gpu, batch)
     return result, request, signatures
 
 
