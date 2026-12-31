@@ -128,6 +128,18 @@ through commit. The active GPU limit is unchanged. The opt-in has its own
 journal identity; do not use existing single-switch scale receipts to
 qualify it.
 
+`janrefill-live1` (2027-01-01): same clean `ff2fd164` binary, depth 16,
+32 streams/inflight, reuse, flag off → on. The 64-task ABBA pilot and
+five 1k crossover blocks each warmed up on 32 tasks before each launch.
+All 48 databases (21,024 rows) replayed against source. Each timed 1k run
+stored 3,000 poses and charged 2,044,349,731 evaluations; matching per-task
+signatures, no failed tasks, peak pending 16 in both arms. Median 39.31 →
+42.21 tasks/s (25.44 → 23.80 ms/task equivalent), paired +9.63%, 7/10 wins,
+descriptive whole-block 95% [−0.013%, +19.64%]. Median process VRAM 990 →
+1,051 MiB, RSS 207.38 → 216.30 MiB. Sampled SM clocks differed (2,159.5 →
+2,013.5 MHz). The interval includes zero. Not evidence of a gain over the
+depth-8 control; no change to defaults.
+
 ## Exact axis reuse in candidate geometry: test only (2026-12-31)
 
 The FP64 tree transform can reuse the reference origin and normalized axis
