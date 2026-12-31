@@ -1,8 +1,9 @@
 """Split each resident MC chunk's snapshot readback into gaps and copy time, offline.
 
 Reads the CUPTI activity TSV consumed by activity_report.py. Within one
-(device, context, stream) FIFO, a chunk owns the DtoH copies between its MC
-kernel and the next kernel. All sums are per-stream device intervals: streams run
+(device, context, stream) FIFO, an ordinary MC chunk owns only the contiguous
+DtoH copies immediately following its kernel. Require positive durations for
+interval accounting. All sums are per-stream device intervals: streams run
 concurrently, so never add them up as wall time. Check collector stderr for
 successful flush and zero drops separately. Without an independent snapshot
 inventory a truncated full snapshot can resemble a valid smaller snapshot.
@@ -15,15 +16,16 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_engines import atomic_json, digest
 from run_throughput_bench import require
 
 FIELDS = ('kind', 'device', 'context', 'stream', 'start', 'end', 'bytes',
           'grid_x', 'block_x', 'registers', 'local_bytes', 'name')
 # Entries launched by GpuMcWorkspace::launch_impl, which fixes the snapshot copies.
-# The ragged cross-ligand entry reads back differently and is deliberately absent.
+# Exclude ragged and steric paths with different or additional readbacks.
 MC_KERNELS = frozenset((
-    'fd_vina_mc_chunk_f32', 'fd_vina_steric_mc_chunk_f32', 'fd_vina_steric_exchange_f32',
+    'fd_vina_mc_chunk_f32',
     'fd_vina_mc_chunk_warp_f32', 'fd_vina_mc_chunk_warp_opt00_f32'))
 DTOH = '2'  # CUpti_ActivityMemcpyKind
 # 7/5: current and best poses with/without torsions. 4/3: best pose only.
@@ -79,7 +81,8 @@ def reduce_copy_intervals(rows, expected_chunks, copy_counts=FULL_SNAPSHOT_COUNT
     """Optional independent inventory: one (chains, torsions, include_current)
     per launch, compared as a multiset since the trace lacks task IDs."""
     require(type(expected_chunks) is int and expected_chunks > 0, 'expected chunk count must be positive')
-    require(copy_counts and set(copy_counts) <= set(COPY_COUNTS), 'unsupported copy count')
+    copy_counts = frozenset(copy_counts)
+    require(copy_counts and copy_counts.issubset(COPY_COUNTS), 'unsupported copy count')
     streams = collections.defaultdict(list)
     for row in rows:
         r = parse_record(row)
@@ -92,7 +95,7 @@ def reduce_copy_intervals(rows, expected_chunks, copy_counts=FULL_SNAPSHOT_COUNT
         require(all(a['end'] <= b['start'] for a, b in zip(records, records[1:])),
                 'overlapping or duplicate records on the same stream')
         groups = []  # (MC kernel, its DtoH copies)
-        copies = None  # None unless the latest kernel on this stream is MC
+        copies = None  # Set only during a contiguous MC snapshot.
         for r in records:
             if r['kind'] == 'kernel':
                 copies = None
@@ -102,6 +105,7 @@ def reduce_copy_intervals(rows, expected_chunks, copy_counts=FULL_SNAPSHOT_COUNT
             elif r['name'] == DTOH and copies is not None:
                 copies.append(r)
             else:
+                copies = None
                 u = unrelated[r['name']]
                 u['calls'] += 1
                 u['sum_ns'] += r['end'] - r['start']
@@ -156,7 +160,7 @@ def main(argv=None):
         shapes = json.loads(args.inventory.read_bytes())
         require(isinstance(shapes, list) and all(isinstance(x, list) and len(x) == 3 for x in shapes),
                 'expected an array of snapshot triples')
-    with args.trace.open() as f:
+    with args.trace.open(newline='') as f:
         reader = csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE)
         require(tuple(reader.fieldnames or ()) == FIELDS, 'unexpected trace header')
         report = reduce_copy_intervals(reader, args.expected_chunks, args.copies_per_chunk,

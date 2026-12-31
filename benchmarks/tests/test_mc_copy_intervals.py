@@ -52,6 +52,15 @@ class CopyIntervalTests(unittest.TestCase):
                          {'1': dict(calls=2, sum_ns=2, bytes=131),
                           '2': dict(calls=2, sum_ns=2, bytes=13)})
 
+    def test_snapshot_cannot_cross_an_upload(self):
+        rows = chunk(100, FLEX)
+        for gap in (111, 117, 126):
+            with self.subTest(gap=gap), self.assertRaisesRegex(ValueError, 'DtoH copies'):
+                reduce_copy_intervals(rows + [copy(gap, gap+1, 8, kind=1)], 1, (7,))
+        rows.extend([copy(140, 141, 4, kind=1), copy(145, 146, 8)])
+        report = reduce_copy_intervals(rows, 1, iter([7]))
+        self.assertEqual(report['unrelated_copies_by_kind']['2']['bytes'], 8)
+
     def test_interleaved_streams_contexts_and_devices(self):
         rows = [r for where in ({}, dict(stream=2), dict(context=2), dict(device=1))
                 for r in chunk(100, RIGID, **where)]
@@ -73,7 +82,7 @@ class CopyIntervalTests(unittest.TestCase):
             'bad state': chunk(100, [STATE+1] + RIGID[1:]),
             'next kernel before last copy': good[:3] + [kernel(120, 121)] + good[3:],
             'copy overlaps kernel': [good[0], copy(109, 116, STATE)] + good[2:],
-            'copies overlap': good[:2] + [copy(16, 19, VEC), copy(116, 119, VEC)] + good[3:],
+            'copies overlap': good[:2] + [copy(116, 119, VEC)] + good[3:],
             'duplicate': good + good[-1:],
         }
         for label, rows in cases.items():
@@ -86,6 +95,7 @@ class CopyIntervalTests(unittest.TestCase):
     def test_nonsensical_records_are_rejected(self):
         good = chunk(100, RIGID)
         for index, field, value in (
+                (0, 'name', 'fd_vina_steric_exchange_f32'),
                 (0, 'name', 'fd_vina_mc_chunk_ragged_f32'), (0, 'name', 'fd_new_mc_chunk'),
                 (0, 'bytes', '1'), (0, 'grid_x', '0'), (0, 'kind', 'marker'),
                 (0, 'start', '0'), (0, 'end', '99'), (0, 'end', '100'), (1, 'start', 'x'), (1, 'bytes', '0'),
