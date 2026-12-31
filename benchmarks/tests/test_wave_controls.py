@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
 from compare_overlap import compare, check_switches
 from journal_memory import attempt as measure_journal
 from compare_reuse import analyze as reuse_analyze, compare_builds, parse_args as reuse_parse_args, selection_stages, snapshot_stages
-from overlap_pairs import order, validate_receipt
+from overlap_pairs import order, paired_metric, validate_receipt
 from overlap_pilot import stages as pilot_stages
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
@@ -25,7 +25,6 @@ from verify_sdf_export import expected, audit
 
 class WaveControls(unittest.TestCase):
     def test_unobserved_commit_keeps_every_pair_without_imputing_a_timestamp(self):
-        from compare_reuse import paired_metric
         key = 'first_visible_journal_commit_s'
         for arm in 'AB':
             pairs = [{a: {key: 1.0} for a in 'AB'} for _ in range(10)]
@@ -44,6 +43,29 @@ class WaveControls(unittest.TestCase):
         for invalid in [0, -1, True, float('nan'), float('inf'), None]:
             with self.assertRaises(ValueError):
                 selection_stages(dict(stage_profile_ms=dict(profile,resident_tail=invalid)))
+
+    def test_no_pending_requires_a_drain_followed_by_another_submission(self):
+        profile = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,
+                       resident_tail=10., writer_commit_ack=1.)
+        key = 'resident_no_pending_ms'
+        observed = selection_stages(dict(stage_profile_ms=dict(profile, resident_no_pending=3.)))
+        absent = selection_stages(dict(stage_profile_ms=profile))
+        self.assertIsNone(absent[key])
+        self.assertEqual(observed.keys(), absent.keys())
+        for invalid in [None, True, -1, float('nan'), float('inf')]:
+            with self.assertRaises(ValueError):
+                selection_stages(dict(stage_profile_ms=dict(profile, resident_no_pending=invalid)))
+        for name in profile:
+            with self.assertRaises(ValueError):
+                selection_stages(dict(stage_profile_ms={k:v for k,v in profile.items() if k != name}))
+        for arm in 'AB':
+            pairs = [dict(A=observed, B=observed) for _ in range(10)]
+            pairs[4][arm] = absent
+            result = paired_metric(pairs, key)
+            self.assertIsNone(result['paired_delta_pct'])
+            self.assertIsNone(result['ci95'])
+            self.assertEqual(result['missing'][arm], 1)
+            self.assertIn('not observed', result['reason'])
 
     def test_snapshot_breakdown_is_optional_but_complete_and_nested(self):
         profile = dict(resident_candidate_selection=13., resident_wait_snapshot=9., resident_workspace=2.,

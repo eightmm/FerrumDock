@@ -82,10 +82,17 @@ def selection_stages(batch):
     # These counters overlap. Never sum them or substitute them for wall time.
     names = ('resident_candidate_selection', 'resident_wait_snapshot', 'resident_workspace',
              'resident_tail', 'resident_no_pending', 'writer_commit_ack')
-    profile = batch['stage_profile_ms']
-    require(all(type(profile.get(k)) in (int,float) and math.isfinite(profile[k]) and
-                profile[k]>0 for k in names), 'missing or invalid selection stage')
-    return {k+'_ms':profile[k] for k in names}
+    profile = batch.get('stage_profile_ms')
+    require(isinstance(profile, dict), 'missing stage profile')
+    # ResidentPool::before_submission only records a gap when a fully drained
+    # queue receives another submission. It may stay busy until the final drain.
+    for name in names:
+        if name == 'resident_no_pending' and name not in profile:
+            continue
+        value = profile.get(name)
+        require(type(value) in (int, float) and math.isfinite(value) and value > 0,
+                'missing or invalid selection stage')
+    return {k+'_ms': profile.get(k) for k in names}
 
 
 def snapshot_stages(batch, *, required=True):

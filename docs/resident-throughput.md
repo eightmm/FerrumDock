@@ -2,6 +2,48 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Verification depth at fixed workspace reuse (2026-12-31)
+
+`speed-width2`, clean `83914918`, bundled `d0a2dd3a…`, RTX PRO 6000
+Blackwell Max-Q, 580.196.07. For the four-receptor packed DB throughput
+trial keep `--reuse-workspaces --resident-streams 32 --max-inflight 32
+--verify-overlap-receptors 4 --device-budget-mib 8192` and compare only
+`--verify-overlap 16` (A) vs `--verify-overlap 8` (B). The latter allows
+more concurrent searches, **not** fewer input checks. Peak pending chunks
+(median) rose from 16 to 24. This is a throughput candidate, not a new CLI
+default or a kernel speedup. First launcher failed before docking: it passed
+the manifest rather than its directory to `--ligand-library`.
+
+Ordered Vina OPT00 Warp4, seed 42, 1,024 × 15, local cap 128, nine modes
+requested / three stored. Separate 32-task warm processes, 64-task pilot,
+then 20 screen processes on the same 1,000 tasks, `ABBABAABABBABAABABBA`.
+Measured screen wall through DB publication excludes later verification.
+Per-task effort, stored poses and artifact signatures matched on replay;
+input prefixes and receptor assignments checked against the original roster.
+All 20 timed runs: 3,000 stored poses, 2,044,349,731 evaluations, 1,012,358
+completed chains, 15,185,370 proposals, 998,750 failed local solves. No OOM
+recovery. Matched shortfalls, not full-chain success or all-nine parity.
+
+| Median | A | B | Paired median change |
+|---|---:|---:|---:|
+| Tasks/s | 41.64 | 45.79 | +10.08% |
+| Amortized ms/task, not latency | 24.02 | 21.84 | −9.15% |
+| Sampled process VRAM peak, MiB | 984 | 1,025 | +4.18% |
+| Peak RSS, MiB | 208.88 | 222.17 | +6.34% |
+| Snapshot wait, s | 15.11 | 12.91 | −15.51% |
+| Candidate selection, s | 3.13 | 3.18 | +3.28% |
+
+B faster in all ten pairs (+6.52 to +20.55%). Five-block bootstrap 95%
+percentiles +9.35 to +10.47% (10,000 resamples, seed 20261226) describe
+these repeats only. **Not stationary**: first six pairs 42.26 → 46.24/s,
+seventh 36.31 → 43.77/s across the slowdown, last three 35.96 → 38.88/s.
+All included. Shared device, 49,610 MiB already in use; lease-wide temperature
+55–89°C. No attribution to thermal or host effects, no guarantee of sustained
+40/s. No independent latency or accuracy measurement. Stages overlap.
+`resident_no_pending` requires a full drain followed by new work. Six B
+profiles lacked that event. Report its paired result as null with missing
+counts, never as a zero or by excluding those runs.
+
 ## Exact axis reuse in candidate geometry (2026-12-31)
 
 The FP64 tree transform can reuse the reference origin and normalized axis
@@ -221,6 +263,13 @@ from the timed-out follow-on were counted.
 | Lazy identity including resets | −0.001 [−0.026, +0.050] |
 | Lazy identity including resets, column storage | −0.287 [−0.357, −0.255] |
 
+Follow-on accepted-step updates (`cf2-fuse`): `commit_xy` −0.047%, `commit_y`
+−0.261%, `exchange_xy` −1.077% [−1.314, −1.041], the last faster in all ten
+pairs. Compact stage (`wc2-words`): one word −2.803% [−14.484, +8.080],
+two words −1.870% [−4.004, −1.617]. Combined variants (`wc2-combo`):
+`early_col` −1.815%, `swap_col` −2.678%, `swap_alias_col` **+52.837%**
+[−18.814, +72.927]. Edge and timed state checks passed, but control medians
+varied from 497 to 1,061 ms across experiments. Do not add the gains.
 None establishes faster end-to-end screening. Bundled PTX unchanged.
 
 ### 1k staged workspace: no promotion
