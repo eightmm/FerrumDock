@@ -27,6 +27,16 @@ a multi-hour soak or a default change. The 50/s target needs another
   `c6e77ec5c3e829c55988f7173ad0f691df1a436a8e1d31532573200ccc246227`.
   Every task matched **both** historical signature maps below, including
   incomplete chains and actual effort. No claim about unstored modes.
+- Workload breakdown (`jan100-event-strata1`): all 100,000 atom counts,
+  active torsion counts and evaluation totals matched the stored manifests.
+  56,070 tasks had 4–7 torsions and accounted for 54.41% of summed kernel
+  event intervals. 26,386 had ≥8 torsions (31.04% of intervals). Only 545
+  had ≥16 torsions. Separately, 40,891 had 25–32 atoms and 28,008 had
+  33–48 atoms; no task exceeded 64 atoms. These are overlapping dimensions.
+  For each task, divide kernel interval per evaluation by the median of
+  that quantity in its 1,000-commit block. The median ratio was 0.977 for
+  4–7 torsions and 1.150 for 8–11. This descriptive normalization does not
+  isolate ligand effects from stream contention or turn events into wall time.
 
 ## Historical 100k effort reconciliation (2027-01-01)
 
