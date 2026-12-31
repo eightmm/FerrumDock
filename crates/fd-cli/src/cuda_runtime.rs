@@ -73,18 +73,17 @@ fn receptor_sites(
     system: &MolecularSystem,
     profile: CudaScoringProfile,
 ) -> InputResult<Vec<fd_cuda::FdAtomSiteF32>> {
-    system
-        .receptor_sites
-        .iter()
-        .map(|(pos, template)| {
-            profile
-                .xs_site(
-                    u32::from(template.xs_type_id),
-                    [pos.x as f32, pos.y as f32, pos.z as f32],
-                )
-                .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))
-        })
-        .collect()
+    let mut sites = Vec::with_capacity(system.receptor_sites.len());
+    for (pos, template) in &system.receptor_sites {
+        let site = profile
+            .xs_site(
+                u32::from(template.xs_type_id),
+                [pos.x as f32, pos.y as f32, pos.z as f32],
+            )
+            .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))?;
+        sites.push(site);
+    }
+    Ok(sites)
 }
 
 fn usage_err(message: impl Into<String>) -> (u8, String) {
@@ -187,28 +186,20 @@ pub fn cuda_pose_geometry(
         f64::from(raw.orientation[3]),
     )?
     .canonicalize();
-    let torsions = raw
-        .torsions
-        .iter()
-        .map(|&t| wrap_angle_pi(f64::from(t)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut torsions = Vec::with_capacity(raw.torsions.len());
+    for &t in &raw.torsions {
+        torsions.push(wrap_angle_pi(f64::from(t))?);
+    }
 
-    let kinematics_pose = Pose {
+    let mut pose = Pose {
         translation: offset,
-        orientation,
-        torsions: torsions.clone(),
-    };
-    let mut atom_coords = vec![Vec3::ZERO; num_atoms];
-    system
-        .kinematics
-        .apply_pose(&kinematics_pose, &mut atom_coords)?;
-
-    let world_pose = Pose {
-        translation: offset + pivot,
         orientation,
         torsions,
     };
-    Ok((world_pose, atom_coords))
+    let mut atom_coords = vec![Vec3::ZERO; num_atoms];
+    system.kinematics.apply_pose(&pose, &mut atom_coords)?;
+    pose.translation = offset + pivot;
+    Ok((pose, atom_coords))
 }
 
 pub fn cuda_opt_outcome(
@@ -367,14 +358,29 @@ pub fn build_cuda_ligand_desc(
 
     // `system.intra_pairs` indices refer to `system.ligand_sites`; convert back
     // to full `ligand.atoms` indices expected by `LocalOptLigandDesc`.
-    let intra_pairs = system
-        .intra_pairs
+    // Validate the narrowing once per site, not twice per pair.
+    if system
+        .ligand_sites
         .iter()
-        .map(|&(a, b)| FdIntraPairU32 {
-            atom_a: system.ligand_sites[a].atom_index as u32,
-            atom_b: system.ligand_sites[b].atom_index as u32,
-        })
-        .collect();
+        .any(|s| u32::try_from(s.atom_index).is_err())
+    {
+        return Err(usage_err(
+            "invalid CUDA ligand descriptor: atom index exceeds u32",
+        ));
+    }
+    let sites = &system.ligand_sites;
+    let mut intra_pairs = Vec::with_capacity(system.intra_pairs.len());
+    for &(a, b) in &system.intra_pairs {
+        if a >= sites.len() || b >= sites.len() {
+            return Err(usage_err(
+                "invalid CUDA ligand descriptor: intra pair index out of range",
+            ));
+        }
+        intra_pairs.push(FdIntraPairU32 {
+            atom_a: sites[a].atom_index as u32,
+            atom_b: sites[b].atom_index as u32,
+        });
+    }
 
     let desc = LocalOptLigandDesc {
         atoms,
@@ -442,16 +448,13 @@ fn pack_coordinates(system: &MolecularSystem, poses: &[Pose]) -> InputResult<Pac
             _pad: 0,
         })
         .collect::<Vec<_>>();
-    let pairs = system
-        .intra_pairs
-        .iter()
-        .map(|&(a, b)| {
-            Ok(FdIntraPairU32 {
-                atom_a: u32::try_from(a).map_err(exec_err)?,
-                atom_b: u32::try_from(b).map_err(exec_err)?,
-            })
-        })
-        .collect::<InputResult<Vec<_>>>()?;
+    let mut pairs = Vec::with_capacity(system.intra_pairs.len());
+    for &(a, b) in &system.intra_pairs {
+        pairs.push(FdIntraPairU32 {
+            atom_a: u32::try_from(a).map_err(exec_err)?,
+            atom_b: u32::try_from(b).map_err(exec_err)?,
+        });
+    }
     let count = atoms
         .len()
         .checked_mul(poses.len())
@@ -459,21 +462,23 @@ fn pack_coordinates(system: &MolecularSystem, poses: &[Pose]) -> InputResult<Pac
         .ok_or_else(|| usage_err("CUDA pose batch exceeds coordinate span"))?;
     let mut coords = Vec::new();
     coords.try_reserve_exact(count).map_err(exec_err)?;
-    let mut scratch = vec![Vec3::ZERO; system.kinematics.reference_coords().len()];
-    for pose in poses {
-        system
-            .kinematics
-            .apply_pose(pose, &mut scratch)
-            .map_err(exec_err)?;
-        coords.extend(system.ligand_sites.iter().map(|site| {
-            let p = scratch[site.atom_index];
-            FdVec3F32 {
-                x: p.x as f32,
-                y: p.y as f32,
-                z: p.z as f32,
-                _pad: 0.0,
-            }
-        }));
+    if !poses.is_empty() {
+        let mut scratch = vec![Vec3::ZERO; system.kinematics.reference_coords().len()];
+        for pose in poses {
+            system
+                .kinematics
+                .apply_pose(pose, &mut scratch)
+                .map_err(exec_err)?;
+            coords.extend(system.ligand_sites.iter().map(|site| {
+                let p = scratch[site.atom_index];
+                FdVec3F32 {
+                    x: p.x as f32,
+                    y: p.y as f32,
+                    z: p.z as f32,
+                    _pad: 0.0,
+                }
+            }));
+        }
     }
     Ok(PackedCoordinates {
         atoms,
@@ -526,19 +531,282 @@ pub fn solve_cuda_batch(
     config: &LocalOptConfig,
     budget: usize,
 ) -> Result<fd_cuda::LocalOptBatchResult, String> {
-    let starts = starts
-        .iter()
-        .map(|start| cuda_opt_start(start, system))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
+    let mut cuda_starts = Vec::with_capacity(starts.len());
+    for start in starts {
+        cuda_starts.push(cuda_opt_start(start, system).map_err(|error| error.to_string())?);
+    }
     workspace
         .minimize_batch_with_variant_and_mapping(
             grid,
             cuda_variant(config.variant),
             mapping,
-            &starts,
+            &cuda_starts,
             cuda_opt_options(config, budget).map_err(|error| error.to_string())?,
             cuda_variant_params(config),
         )
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule};
+    use std::path::PathBuf;
+
+    fn fixture_path(rel: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(rel)
+    }
+
+    fn load_1hsg_system(profile: ScoringProfileId) -> (PreparedMolecule, MolecularSystem) {
+        let receptor =
+            load_prepared_molecule(&fixture_path("pdb_complexes/1hsg/receptor.fdmol")).unwrap();
+        let ligand =
+            load_prepared_molecule(&fixture_path("pdb_complexes/1hsg/ligand.fdmol")).unwrap();
+        let search_box =
+            SearchBox::new(Vec3::new(16.0, 25.0, 4.0), Vec3::new(22.0, 22.0, 22.0)).unwrap();
+        let system = build_molecular_system_with_profile(
+            &receptor,
+            &ligand,
+            search_box,
+            fd_scoring::VinaPairScorer::for_profile(profile),
+            profile,
+        )
+        .unwrap();
+        (ligand, system)
+    }
+
+    #[test]
+    fn build_cuda_ligand_desc_exact_parity_and_capacity() {
+        for profile in [ScoringProfileId::Vina, ScoringProfileId::Vinardo] {
+            let (ligand, system) = load_1hsg_system(profile);
+            let desc = build_cuda_ligand_desc(&ligand, &system, profile).unwrap();
+
+            assert_eq!(desc.atoms.len(), ligand.atoms.len());
+            assert_eq!(desc.atoms.capacity(), ligand.atoms.len());
+            assert_eq!(desc.joints.len(), system.kinematics.joints().len());
+            assert_eq!(desc.intra_pairs.len(), system.intra_pairs.len());
+            assert_eq!(desc.intra_pairs.capacity(), system.intra_pairs.len());
+
+            let pivot = system.kinematics.pivot_ref();
+            assert_eq!(
+                desc.pivot_ref,
+                [pivot.x as f32, pivot.y as f32, pivot.z as f32]
+            );
+
+            for (idx, (got, atom)) in desc.atoms.iter().zip(&ligand.atoms).enumerate() {
+                let pos = atom.raw.position_angstrom;
+                assert_eq!(got.ref_x, pos.x as f32);
+                assert_eq!(got.ref_y, pos.y as f32);
+                assert_eq!(got.ref_z, pos.z as f32);
+                assert_eq!(got._pad0, 0);
+                assert_eq!(got._pad1, 0);
+                match atom.xs_type {
+                    Some(xs) => {
+                        let tmpl =
+                            XsSiteTemplate::from_type_id_with_profile(idx, xs as u8, profile)
+                                .unwrap();
+                        let expected_flags = u32::from(tmpl.hydrophobic)
+                            | (u32::from(tmpl.donor) << 1)
+                            | (u32::from(tmpl.acceptor) << 2);
+                        assert_eq!(got.type_id, u32::from(xs as u8));
+                        assert_eq!(got.radius, tmpl.radius_angstrom as f32);
+                        assert_eq!(got.flags, expected_flags);
+                    }
+                    None => {
+                        assert_eq!(got.type_id, FD_NO_XS_TYPE);
+                        assert_eq!(got.radius, 0.0);
+                        assert_eq!(got.flags, 0);
+                    }
+                }
+            }
+
+            for (got, &(a, b)) in desc.intra_pairs.iter().zip(&system.intra_pairs) {
+                assert_eq!(got.atom_a, system.ligand_sites[a].atom_index as u32);
+                assert_eq!(got.atom_b, system.ligand_sites[b].atom_index as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn build_cuda_ligand_desc_rejects_invalid_inputs() {
+        let (ligand, mut system) = load_1hsg_system(ScoringProfileId::Vina);
+        let oob = system.ligand_sites.len();
+        system.intra_pairs.push((0, oob));
+        let err = build_cuda_ligand_desc(&ligand, &system, ScoringProfileId::Vina).unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("intra pair index out of range"));
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            // A narrowing cast alone would silently map this back to a valid atom.
+            system.intra_pairs.pop();
+            let idx = system.intra_pairs[0].0;
+            system.ligand_sites[idx].atom_index += 1usize << 32;
+            let err = build_cuda_ligand_desc(&ligand, &system, ScoringProfileId::Vina).unwrap_err();
+            assert_eq!(err.0, 2);
+            assert!(err.1.contains("atom index exceeds u32"));
+        }
+
+        let (mut bad_ligand, valid_system) = load_1hsg_system(ScoringProfileId::Vina);
+        bad_ligand.atoms[0].raw.position_angstrom.x = f64::NAN;
+        let err =
+            build_cuda_ligand_desc(&bad_ligand, &valid_system, ScoringProfileId::Vina).unwrap_err();
+        assert_eq!(err.0, 2);
+    }
+
+    #[test]
+    fn cuda_pose_geometry_exact_parity_and_no_extra_torsion_capacity() {
+        let (_ligand, system) = load_1hsg_system(ScoringProfileId::Vina);
+        let n_torsions = system.kinematics.joints().len();
+        assert!(n_torsions > 4, "1hsg fixture should have many torsions");
+
+        let raw = LocalOptPoseF32 {
+            translation: [1.25, -2.5, 0.75],
+            orientation: [-0.5, 0.5, -0.5, 0.5],
+            torsions: (0..n_torsions).map(|i| (i as f32) * 0.9 - 4.0).collect(),
+        };
+
+        let (pose, coords) = cuda_pose_geometry(&raw, &system).unwrap();
+        assert_eq!(pose.torsions.len(), n_torsions);
+        assert_eq!(pose.torsions.capacity(), n_torsions);
+
+        // Reference calculation matching the pre-optimization contract.
+        let offset = Vec3::new(
+            f64::from(raw.translation[0]),
+            f64::from(raw.translation[1]),
+            f64::from(raw.translation[2]),
+        );
+        let expected_q = UnitQuaternion::new_normalized(
+            f64::from(raw.orientation[0]),
+            f64::from(raw.orientation[1]),
+            f64::from(raw.orientation[2]),
+            f64::from(raw.orientation[3]),
+        )
+        .unwrap()
+        .canonicalize();
+        let expected_torsions: Vec<f64> = raw
+            .torsions
+            .iter()
+            .map(|&t| wrap_angle_pi(f64::from(t)).unwrap())
+            .collect();
+        let expected_kin = Pose {
+            translation: offset,
+            orientation: expected_q,
+            torsions: expected_torsions.clone(),
+        };
+        let mut expected_coords = vec![Vec3::ZERO; system.kinematics.reference_coords().len()];
+        system
+            .kinematics
+            .apply_pose(&expected_kin, &mut expected_coords)
+            .unwrap();
+
+        assert_eq!(pose.translation, offset + system.kinematics.pivot_ref());
+        assert_eq!(pose.orientation, expected_q);
+        assert_eq!(pose.torsions, expected_torsions);
+        assert_eq!(coords, expected_coords);
+    }
+
+    #[test]
+    fn cuda_pose_geometry_rejects_invalid_inputs() {
+        let (_ligand, system) = load_1hsg_system(ScoringProfileId::Vina);
+        let n_torsions = system.kinematics.joints().len();
+
+        let bad_q = LocalOptPoseF32 {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [0.0, 0.0, 0.0, 0.0],
+            torsions: vec![0.0; n_torsions],
+        };
+        assert!(cuda_pose_geometry(&bad_q, &system).is_err());
+
+        let mut bad_torsion = LocalOptPoseF32 {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![0.0; n_torsions],
+        };
+        bad_torsion.torsions[0] = f32::NAN;
+        assert!(cuda_pose_geometry(&bad_torsion, &system).is_err());
+
+        let wrong_len = LocalOptPoseF32 {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![0.0; n_torsions - 1],
+        };
+        assert!(cuda_pose_geometry(&wrong_len, &system).is_err());
+    }
+
+    #[test]
+    fn receptor_sites_exact_parity_capacity_and_invalid_type() {
+        let (_ligand, mut system) = load_1hsg_system(ScoringProfileId::Vina);
+        assert!(system.receptor_sites.len() > 100);
+
+        for profile in [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo] {
+            let sites = receptor_sites(&system, profile).unwrap();
+            assert_eq!(sites.len(), system.receptor_sites.len());
+            assert_eq!(sites.capacity(), system.receptor_sites.len());
+            for (got, (pos, tmpl)) in sites.iter().zip(&system.receptor_sites) {
+                let expected = profile
+                    .xs_site(
+                        u32::from(tmpl.xs_type_id),
+                        [pos.x as f32, pos.y as f32, pos.z as f32],
+                    )
+                    .unwrap();
+                assert_eq!(got.x, expected.x);
+                assert_eq!(got.y, expected.y);
+                assert_eq!(got.z, expected.z);
+                assert_eq!(got.radius, expected.radius);
+                assert_eq!(got.flags, expected.flags);
+                assert_eq!(got._pad, expected._pad);
+            }
+        }
+
+        system.receptor_sites[0].1.xs_type_id = 255;
+        let err = receptor_sites(&system, CudaScoringProfile::Vina).unwrap_err();
+        assert_eq!(err.0, 1);
+    }
+
+    #[test]
+    fn pack_coordinates_exact_parity_empty_and_invalid_pose() {
+        let (_ligand, system) = load_1hsg_system(ScoringProfileId::Vina);
+        let n_torsions = system.kinematics.joints().len();
+
+        let empty = pack_coordinates(&system, &[]).unwrap();
+        assert_eq!(empty.atoms.len(), system.ligand_sites.len());
+        assert_eq!(empty.pairs.len(), system.intra_pairs.len());
+        assert_eq!(empty.pairs.capacity(), system.intra_pairs.len());
+        assert!(empty.coords.is_empty());
+
+        let pose = Pose {
+            translation: Vec3::new(0.5, -0.25, 0.125),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: (0..n_torsions).map(|i| (i as f64) * 0.1).collect(),
+        };
+        let packed = pack_coordinates(&system, std::slice::from_ref(&pose)).unwrap();
+        assert_eq!(packed.pairs.capacity(), system.intra_pairs.len());
+        assert_eq!(packed.coords.len(), system.ligand_sites.len());
+
+        let mut expected_xyz = vec![Vec3::ZERO; system.kinematics.reference_coords().len()];
+        system
+            .kinematics
+            .apply_pose(&pose, &mut expected_xyz)
+            .unwrap();
+        for (got, site) in packed.coords.iter().zip(&system.ligand_sites) {
+            let p = expected_xyz[site.atom_index];
+            assert_eq!(got.x, p.x as f32);
+            assert_eq!(got.y, p.y as f32);
+            assert_eq!(got.z, p.z as f32);
+            assert_eq!(got._pad, 0.0);
+        }
+
+        let bad_pose = Pose {
+            translation: Vec3::ZERO,
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0; n_torsions - 1],
+        };
+        let Err(err) = pack_coordinates(&system, &[bad_pose]) else {
+            panic!("expected torsion count mismatch error");
+        };
+        assert_eq!(err.0, 1);
+    }
 }
