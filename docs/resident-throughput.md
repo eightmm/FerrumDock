@@ -153,6 +153,34 @@ CPU boundary and overflow tests passed. The CR07 full-chain comparison
 includes compact initialization and rebind. Live parity is required before
 routing screen through it; the general constructor stays unchanged.
 
+The archived 100k packed roster (`27b0fb93…` library manifest) has
+70,998 ligands with 1–32 atoms, 29,002 with 33–64 and none above 64
+(maximum 60). Both per-row payload digests and manifest vs PDBQT atom counts
+were checked. At 1024 chains, mean requested savings would be 943,225 B with
+exact sizing or 1,352,652 B rounding each capacity to a multiple of 32.
+These are alternative sizing models, not observed pool assignments. Do not
+multiply by the entire library: only resident workspaces allocate scratch.
+
+**Offline ordered kernel probes.** `benchmarks/empirical_scoring/ordered_kernel_resources.py`
+compiles two PTX files with the same explicitly supplied `--ptxas` and
+`--arch`, retaining PTX, cubins, attempts, logs and comparison in a new
+directory. Example (maintainer only):
+
+```sh
+python3 -B benchmarks/empirical_scoring/ordered_kernel_resources.py "$NEW" \
+  --ptxas "$PTXAS" --arch sm_120 --baseline kernels/rust-ptx/fd_cuda_kernels.ptx \
+  --candidate "$EXPERIMENTAL_PTX"
+```
+
+On sm_120, ptxas 13.2.78, baseline `d0a2dd3a…` used 128 registers,
+624 B stack and 528/1280 B spill stores/loads. Hoisting grid headers
+raised these to 688 B and 596/1444 B. Skipping the last BFGS update
+raised them to 632 B and 580/1420 B. Neither is a promotion candidate.
+Pivot hoisting removed four static evaluator PTX loads but did not reduce
+entry spill counts on sm_75, sm_89 or sm_120. Static instructions and
+compiler reports are not dynamic memory transactions or evidence of
+throughput. No bundled PTX or default changed from these probes.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
