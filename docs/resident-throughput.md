@@ -141,6 +141,23 @@ Snapshot wait fell 85.36 → 36.84 s, but verification wait rose 6.68 →
 116.41 → 126.76 s. These overlapping stages cannot be added or used to
 infer causality. Keep depth 8 as a performance control, not a new default.
 
+For offline CUPTI diagnosis, use
+`python3 benchmarks/empirical_scoring/mc_copy_intervals.py trace.tsv out.json --expected-chunks N --inventory shapes.json`.
+Derive `N` and the JSON array of `[chains, torsions, include_current]`
+triples from the workload and launch policy, not from the trace. Add
+`--copies-per-chunk 3 4 5 7` for mixed best-only and full snapshots. Check
+successful flush and no dropped records separately. Matching the multiset
+of shapes cannot assign streams to tasks or detect every substitution.
+Without the inventory, even a truncated snapshot can match another shape.
+
+Replaying the [historical cupti3 trace](validation-waves.md) with the
+256-task roster and three full snapshots per task matched 768 launches
+and 5,376 DtoH copies (182,255,616 bytes). Summed from each kernel end
+to the last copy end: 380.847 ms before the first copy (97.55%), 7.277 ms
+in recorded copies and 2.270 ms between them. The intervals overlap across
+streams; they do not measure wall time or identify the waiting resource.
+This historical profile is not the four-receptor inflight experiment.
+
 `census-live1`, an isolated `ff2fd164` staged ordered OPT00 diagnostic,
 matched the reference effort, stored poses and artifact signatures for 64
 and 1,000 tasks (64 is a prefix). The 1k run charged 2,044,349,731 calls:
