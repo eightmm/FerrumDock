@@ -2,6 +2,32 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## 100k verification depth 8 with reuse (2027-01-01)
+
+`jan100-depth8-1`, clean `83914918d942bcad943c430f1bcee4d3a7cbe200`,
+CLI `7a0e8f2c…`, PTX `d0a2dd3a…`, single RTX PRO 6000 Blackwell Max-Q.
+Use the depth-8 configuration below: four receptors, 32 streams/inflight,
+ordered Warp4 Vina OPT00, reuse on, staged off, 1,024 × 15 × 128, nine
+requested modes, three stored. Separate warm-up of 32 tasks (1.632 s).
+Prepared inputs to journaled result DB, excluding preparation and offline
+replay: **100,000 unique completions in 2,159.460 s (46.308/s)**, equivalent
+21.595 ms/task, not individual request latency. One run, not a paired gain,
+a multi-hour soak or a default change. The 50/s target needs another
+159.46 s off that wall time at unchanged outputs and effort.
+
+- No failed tasks, retries or OOM splits. Peak open intents 32, pending
+  chunks 24. 59 fresh workspaces, 99,941 rebinds; 4 grid misses, no evictions.
+  GNU time peak RSS 541.61 MiB; sampled process GPU peak 1,170 MiB
+  (17,965 samples). These are not allocation bounds.
+- Stream synchronization 1,243.74 s, candidate selection 394.41 s,
+  intent sync 532.97 s and snapshot decode 24.26 s. These clocks overlap;
+  they cannot be added or interpreted as achievable wall-time savings.
+- Independent replay `jan100-proof1` checked the warm and measured rosters,
+  journal, native readback and 344 measured Parquet groups. DB SHA-256
+  `c6e77ec5c3e829c55988f7173ad0f691df1a436a8e1d31532573200ccc246227`.
+  Every task matched **both** historical signature maps below, including
+  incomplete chains and actual effort. No claim about unstored modes.
+
 ## Historical 100k effort reconciliation (2027-01-01)
 
 Replayed both `ce142677` four-receptor databases (`scale1-100000`, inline
