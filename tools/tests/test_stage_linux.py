@@ -122,7 +122,7 @@ class PackageSourceLabel(unittest.TestCase):
 
 class SmokeArchiveKernelConsistency(unittest.TestCase):
     def build_archive(self, path, *, kernel_manifest=None, provenance_overrides=None,
-                      omit=(), include_manifest_sha=False, staged_lock=None):
+                      omit=(), include_manifest_sha=False, staged_lock=None, altered_notice=None):
         km_bytes = (
             (stage_linux.ROOT / "kernels/rust-ptx/manifest.json").read_bytes()
             if kernel_manifest is None
@@ -149,7 +149,7 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
             "kernel-manifest.json": km_bytes,
             "provenance.json": json.dumps(provenance).encode("utf-8"),
             "LICENSE": b"Apache-2.0\n",
-            "THIRD_PARTY_NOTICES": b"notices\n",
+            "THIRD_PARTY_NOTICES": (stage_linux.ROOT / "THIRD_PARTY_NOTICES").read_bytes(),
             "third-party-licenses.json": b"{}\n",
             "licenses/cuda-rust/LICENSE": b"cuda-rust\n",
         }
@@ -159,6 +159,11 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
             members[f"licenses/bytemuck-{notices.BYTEMUCK_VERSION}/{name}"] = (
                 stage_linux.ROOT / notices.BYTEMUCK_LICENSE_DIR / name
             ).read_bytes()
+        for name in ("LICENSE", "UPSTREAM_README.md", "SHA256SUMS"):
+            path_in_archive = notices.ROTAMER_DATA / name
+            members[path_in_archive.as_posix()] = (stage_linux.ROOT / path_in_archive).read_bytes()
+        if altered_notice:
+            members[altered_notice] += b"\n"
         for name in omit:
             members.pop(name, None)
         sums = "".join(
@@ -219,6 +224,31 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         smoke_linux_archive.prepare(archive, root)
                     ldd.assert_not_called()
+
+    def test_prepare_rejects_missing_or_altered_rotamer_notices_with_valid_checksums(self):
+        archives = {
+            "internal": {"staged_lock": b"version = 4\n"},
+            "package": {"provenance_overrides": {"schema": "fd-linux-package-v1", "lock_sha256": "d" * 64}},
+        }
+        for schema, options in archives.items():
+            for name in ("LICENSE", "UPSTREAM_README.md", "SHA256SUMS"):
+                target = (notices.ROTAMER_DATA / name).as_posix()
+                for missing in (True, False):
+                    with self.subTest(schema=schema, name=name, missing=missing), \
+                            tempfile.TemporaryDirectory() as scratch:
+                        root = Path(scratch) / "root"
+                        root.mkdir()
+                        archive = Path(scratch) / "archive.tar.gz"
+                        self.build_archive(
+                            archive, omit=(target,) if missing else (),
+                            altered_notice=None if missing else target,
+                            **options,
+                        )
+                        with mock.patch.object(subprocess, "check_output", return_value="") as ldd:
+                            with self.assertRaisesRegex(ValueError, target):
+                                smoke_linux_archive.prepare(archive, root)
+                            ldd.assert_not_called()
+                            self.assertFalse((root / "ferrumdock").exists())
 
     def test_prepare_rejects_missing_kernel_manifest(self):
         with tempfile.TemporaryDirectory() as scratch:
