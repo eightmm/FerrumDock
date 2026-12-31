@@ -104,11 +104,20 @@ def restart_record(path, record, binary):
     return dict(record, result_sha256=summary['result_sha256'])
 
 
+HEX_REVISION_RE = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+
+
+def check_revision_format(value, label='invalid embedded revision'):
+    require(isinstance(value, str) and HEX_REVISION_RE.fullmatch(value) is not None, label)
+
+
 def check_build(revision, dirty, expected_revision=None):
     # Archived binaries may predate embedded provenance. Keep that explicit
     # rather than inferring a clean build from the directory name or HEAD.
-    require(revision is None or (isinstance(revision, str) and
-            re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', revision)), 'invalid embedded revision')
+    if expected_revision is not None:
+        check_revision_format(expected_revision, 'invalid expected revision')
+    if revision is not None:
+        check_revision_format(revision, 'invalid embedded revision')
     require(dirty is None or type(dirty) is bool, 'invalid source_dirty')
     require(dirty is not True, 'dirty build')
     clean = revision is not None and dirty is False
@@ -117,8 +126,40 @@ def check_build(revision, dirty, expected_revision=None):
     return clean
 
 
+def parse_oom_counters(container, label='batch manifest'):
+    require(isinstance(container, dict), f'invalid {label}')
+    batches = container.get('batches')
+    require(isinstance(batches, dict), f'missing or invalid batches summary in {label}')
+    require('workspace_oom_splits' in batches, f'missing workspace_oom_splits in {label}')
+    splits = batches['workspace_oom_splits']
+    require(type(splits) is int and splits >= 0, f'invalid workspace_oom_splits in {label}')
+    if 'workspace_oom_exact_retries' in batches:
+        exact_retries = batches['workspace_oom_exact_retries']
+        require(type(exact_retries) is int and exact_retries >= 0,
+                f'invalid workspace_oom_exact_retries in {label}')
+    else:
+        exact_retries = 0
+    return splits, exact_retries
+
+
+def check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
+    require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
+    splits, exact_retries = parse_oom_counters(batch, 'batch manifest')
+    if record is not None:
+        require(isinstance(record, dict), 'invalid verified record')
+        if 'batches' in record:
+            rec_splits, rec_retries = parse_oom_counters(record, 'verified record')
+            require((rec_splits, rec_retries) == (splits, exact_retries),
+                    'verified record OOM counters differ from batch manifest')
+    if not allow_oom_recovery:
+        require(splits == 0 and exact_retries == 0,
+                f'fresh scale qualification forbids OOM recovery '
+                f'(workspace_oom_splits={splits}, workspace_oom_exact_retries={exact_retries})')
+    return splits, exact_retries
+
+
 def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15,
-           expected_revision=None):
+           expected_revision=None, allow_oom_recovery=False):
     import pyarrow.parquet as pq
     manifest = root/f'{size}.json'
     require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
@@ -132,6 +173,11 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
         record = restart_record(restart, record, binary)
         directory = restart/'resumed'
     batch = json.loads((directory/'batch_manifest.json').read_text())
+    splits, exact_retries = check_oom_counters(
+        batch,
+        allow_oom_recovery=allow_oom_recovery,
+        record=record if restart is None else None,
+    )
     require([r['task_id'] for r in batch['tasks']] == list(by_id), 'batch output order mismatch')
     summaries = {r['task_id']: r for r in batch['tasks']}
     receptors = {(r, b): (digest(r), json.loads(Path(b).read_text()))
@@ -164,10 +210,12 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
     clean = check_build(revision, dirty, expected_revision)
     return dict(n=size, row_groups=file.metadata.num_row_groups, effort=dict(effort),
                 build=(revision, dirty), embedded_clean_revision=clean,
+                workspace_oom_splits=splits, workspace_oom_exact_retries=exact_retries,
+                oom_recovery_allowed=allow_oom_recovery,
                 roster=record['manifest_sha256'], receptor_count=receptor_count, sha256=batch['result_db_sha256'])
 
 
-def main():
+def main(argv=None):
     import pyarrow
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('root', type=Path)
@@ -178,10 +226,13 @@ def main():
     p.add_argument('--fixtures', type=Path, help='pdb_complexes directory used to assign receptor paths')
     p.add_argument('--restart', type=Path, help='check recovered output against the original single-size plan')
     p.add_argument('--expected-revision', help='require exact full Git SHA and clean provenance on every measured row')
-    args = p.parse_args()
+    p.add_argument('--allow-oom-recovery', action='store_true',
+                   help='allow nonzero workspace_oom_splits or workspace_oom_exact_retries for intentional recovery/replay')
+    args = p.parse_args(argv)
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
     if args.expected_revision is not None:
+        check_revision_format(args.expected_revision, 'invalid expected revision')
         require(args.source and plan['sizes'], 'revision gate needs source and measured rows')
     if args.restart:
         require(args.source and len(plan['sizes']) == 1, 'restart needs source and one size')
@@ -218,14 +269,17 @@ def main():
             verify_roster(source, tasks, plan, fixtures)
     for size, record in zip(plan['sizes'], records[1:], strict=True):
         rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps,
-                     args.expected_revision)
+                     args.expected_revision, allow_oom_recovery=args.allow_oom_recovery)
         if args.restart:
             rec['restart_summary_sha256'] = digest(args.restart/'summary.json')
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
         reports.append(rec)
     atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
                                library=plan['library'], verifier=digest(__file__), reports=reports,
-                               multi=multi, source_verified=bool(args.source), plan_sha256=digest(args.root/'plan.json'),
+                               multi=multi, source_verified=bool(args.source),
+                               oom_recovery_allowed=args.allow_oom_recovery,
+                               expected_revision=args.expected_revision,
+                               plan_sha256=digest(args.root/'plan.json'),
                                records_sha256=digest(args.root/'verified.jsonl')))
 
 

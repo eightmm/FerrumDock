@@ -19,7 +19,7 @@ from soak_report import matched_plans, memory, progress_counts
 from speed55 import signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
-from verify_scale import check_build, check_inputs, verify_roster, digest, restart_record
+from verify_scale import check_build, check_inputs, check_oom_counters, verify_roster, digest, restart_record
 from verify_sdf_export import expected, audit
 
 
@@ -409,6 +409,28 @@ class WaveControls(unittest.TestCase):
         for multi, inline in [(False, False), (True, True)]:
             with self.assertRaises(ValueError):
                 execution_flags(multi, inline, True)
+
+    def test_scale_separates_no_oom_qualification_from_recovery(self):
+        clean = {'batches': {'workspace_oom_splits': 0}}
+        explicit = {'batches': dict(clean['batches'], workspace_oom_exact_retries=0)}
+        self.assertEqual(check_oom_counters(clean, record=explicit), (0, 0))
+        for index, key in enumerate(explicit['batches']):
+            recovered = {'batches': dict(clean['batches'], **{key: 2})}
+            with self.assertRaisesRegex(ValueError, 'forbids OOM'):
+                check_oom_counters(recovered)
+            self.assertEqual(check_oom_counters(recovered, allow_oom_recovery=True)[index], 2)
+            with self.assertRaisesRegex(ValueError, 'counters differ'):
+                check_oom_counters(recovered, allow_oom_recovery=True, record=clean)
+            for value in (None, False, -1, 0.0, '0'):
+                invalid = {'batches': dict(clean['batches'], **{key: value})}
+                with self.assertRaisesRegex(ValueError, key):
+                    check_oom_counters(invalid, allow_oom_recovery=True)
+        for invalid in ({}, {'batches': None}, {'batches': {}}):
+            with self.assertRaises(ValueError):
+                check_oom_counters(invalid)
+        for revision in ('bad', True, 'F' * 40):
+            with self.assertRaisesRegex(ValueError, 'invalid expected revision'):
+                check_build(None, None, revision)
 
     def test_scale_build_gate_rejects_unknown_dirty_or_mismatched_provenance(self):
         sha = 'ab' * 20

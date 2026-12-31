@@ -95,6 +95,15 @@ were 20–23%. Symmetric 9-mode without support fell 2.97% and 2.15%; no
 consistent gain with support. This is neither docking throughput nor a
 chemical benchmark. Boundary and naive-oracle release tests also passed.
 
+**CH97 no-OOM qualification.** `verify_scale.py` rejects nonzero workspace
+splits or exact-size retries by default, including on resumed runs. Use
+`--allow-oom-recovery` only to verify an intentional recovery experiment;
+the receipt records this policy separately from build provenance. Missing
+exact retries mean zero for legacy and zero-omitting manifests. The split
+counter is required. Fresh runs cross-check the verified record's counters
+when present. A replay of 42 historical runs (51,000 tasks) passed the new
+gate; it does not demonstrate live memory pressure recovery.
+
 **CH97 provenance.** `verify_scale.py --source ... --expected-revision <full-sha>`
 requires the exact embedded Git revision and a boolean clean flag on every
 measured row, in addition to executable and PTX digests. Without the flag,
