@@ -992,6 +992,8 @@ enum McStorage {
 /// bucket. Keep distinct addressable buffers for the unchanged kernel ABI.
 pub(crate) fn mc_atom_scratch(chains: usize, atoms: usize, staged_opt00: bool) -> Option<usize> {
     let full = chains.checked_mul(atoms)?;
+    // Retain the logical indexing limit even for shared-only scratch.
+    u32::try_from(full).ok()?;
     Some(
         if staged_opt00 && (1..=64).contains(&atoms) && chains != 0 {
             1
@@ -1264,8 +1266,6 @@ impl GpuMcWorkspace {
             let atom_work =
                 mc_atom_scratch(max_chains, cap_atoms, storage == McStorage::StagedOpt00)
                     .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
-            let _ = u32::try_from(atom_work)
-                .map_err(|_| CudaError::InvalidInput("atom workspace > u32"))?;
             let tor_work = max_chains
                 .checked_mul(cap_torsions)
                 .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
@@ -3260,6 +3260,13 @@ mod tests {
             }
         }
         assert_eq!(mc_atom_scratch(usize::MAX, 64, true), None);
+        let max_chains = u32::MAX as usize / 64;
+        assert_eq!(mc_atom_scratch(max_chains, 64, true), Some(1));
+        assert_eq!(mc_atom_scratch(max_chains + 1, 64, true), None);
+        assert_eq!(
+            GpuMcWorkspace::estimate_staged_opt00_bytes(max_chains + 1, 64, 0, 0, 0),
+            None
+        );
         assert_eq!(
             GpuMcWorkspace::estimate_staged_opt00_bytes(usize::MAX, 64, 0, 0, 0),
             None

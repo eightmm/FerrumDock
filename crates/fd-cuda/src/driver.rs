@@ -5125,6 +5125,7 @@ mod linux {
     }
 
     struct McLaunchGeometry {
+        atom_scratch: usize,
         blocks: u32,
         threads: u32,
         shared_bytes: u32,
@@ -5197,7 +5198,16 @@ mod linux {
             } else {
                 0
             };
+            // Only K3a with its full dynamic shared layout can accept the
+            // two one-element ABI placeholders instead of global scratch.
+            let atom_scratch = crate::mc::mc_atom_scratch(
+                num_chains as usize,
+                num_atoms as usize,
+                self == Self::Warp4Opt00 && shared_bytes != 0,
+            )
+            .ok_or(CudaError::InvalidInput("mc atom work overflow"))?;
             Ok(McLaunchGeometry {
+                atom_scratch,
                 blocks,
                 threads: warps * crate::coop_dispatch::CUDA_WARP_SIZE,
                 shared_bytes,
@@ -5280,14 +5290,7 @@ mod linux {
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("mc dimension overflow"))?;
             let geometry = self.mode.geometry(num_atoms, num_chains)?;
-            // Only the checked K3a specialization with its full dynamic
-            // shared layout can use the two one-element ABI placeholders.
-            let atom_work = crate::mc::mc_atom_scratch(
-                num_chains as usize,
-                num_atoms as usize,
-                self.mode == McChunkMode::Warp4Opt00 && geometry.shared_bytes != 0,
-            )
-            .ok_or(CudaError::InvalidInput("mc atom work overflow"))?;
+            let atom_work = geometry.atom_scratch;
             let tor_work = (num_torsions as usize)
                 .checked_mul(num_chains as usize)
                 .ok_or(CudaError::InvalidInput("mc torsion work overflow"))?;
@@ -5699,6 +5702,11 @@ mod linux {
                 assert_eq!(mode.symbol(), expected_symbol);
                 for (atoms, bytes) in [(1, bytes_at_64 / 64), (64, bytes_at_64), (65, 0)] {
                     let g = mode.geometry(atoms, 9).unwrap();
+                    let shared_only = mode == McChunkMode::Warp4Opt00 && atoms <= 64;
+                    assert_eq!(
+                        g.atom_scratch,
+                        if shared_only { 1 } else { 9 * atoms as usize }
+                    );
                     assert_eq!(
                         (g.blocks, g.threads, g.shared_bytes),
                         (blocks, threads, bytes)
@@ -5709,6 +5717,12 @@ mod linux {
 
         #[test]
         fn mc_launch_geometry_rejects_invalid_dimensions() {
+            for mode in [McChunkMode::Steric, McChunkMode::Exchange] {
+                assert_eq!(mode.geometry(64, 16).unwrap().atom_scratch, 1024);
+            }
+            assert!(McChunkMode::Warp4Opt00
+                .geometry(64, u32::MAX / 64 + 1)
+                .is_err());
             let steric = McChunkMode::Steric;
             assert_eq!(steric.symbol(), "fd_vina_steric_mc_chunk_f32");
             let launch = steric.geometry(64, 16).unwrap();
