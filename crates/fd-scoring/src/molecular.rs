@@ -296,11 +296,13 @@ impl MolecularSystem {
     /// Check indices, uniqueness, site parameters, weights and the box. Fields
     /// are public, so every evaluation repeats this check.
     pub fn validate(&self) -> Result<(), EvalError> {
+        const MASK_LIMIT: usize = u64::BITS as usize;
+
         self.search_box.validate()?;
         self.scorer.validate_weights()?;
-        if self.scoring_profile() != ScoringProfileId::Vina
-            && self.scorer.weights
-                != VinaWeights::from(profile_for(self.scoring_profile()).weights())
+        let profile = self.scoring_profile();
+        if profile != ScoringProfileId::Vina
+            && self.scorer.weights != VinaWeights::from(profile_for(profile).weights())
         {
             return Err(EvalError::InvalidInput(
                 "scorer weights disagree with the pinned weights of the scoring profile",
@@ -315,25 +317,37 @@ impl MolecularSystem {
             if !position.is_finite() {
                 return Err(EvalError::NonFinite("receptor coordinates"));
             }
-            site.validate(self.scoring_profile())?;
+            site.validate(profile)?;
         }
-        let mut atoms = BTreeSet::new();
-        for site in &self.ligand_sites {
-            site.validate(self.scoring_profile())?;
-            if site.atom_index >= self.kinematics.reference_coords().len()
-                || !atoms.insert(site.atom_index)
-            {
-                return Err(EvalError::InvalidInput(
-                    "ligand site atom indices must be unique and in range",
-                ));
-            }
+        let atom_count = self.kinematics.reference_coords().len();
+        if atom_count <= MASK_LIMIT {
+            let mut seen = 0u64;
+            validate_ligand_sites(&self.ligand_sites, profile, atom_count, |index| {
+                let bit = 1u64 << index;
+                let fresh = (seen & bit) == 0;
+                seen |= bit;
+                fresh
+            })?;
+        } else {
+            let mut seen = BTreeSet::new();
+            validate_ligand_sites(&self.ligand_sites, profile, atom_count, |index| {
+                seen.insert(index)
+            })?;
         }
-        let mut pairs = BTreeSet::new();
-        for &(a, b) in &self.intra_pairs {
-            if a >= b || b >= self.ligand_sites.len() || !pairs.insert((a, b)) {
-                return Err(EvalError::InvalidInput(
-                    "intramolecular pairs must be unique, in range and ordered a < b",
-                ));
+        if !self.intra_pairs.is_empty() {
+            let site_count = self.ligand_sites.len();
+            if site_count <= MASK_LIMIT {
+                let mut seen = [0u64; MASK_LIMIT];
+                validate_intra_pairs(&self.intra_pairs, site_count, |a, b| {
+                    let bit = 1u64 << b;
+                    let row = &mut seen[a];
+                    let fresh = (*row & bit) == 0;
+                    *row |= bit;
+                    fresh
+                })?;
+            } else {
+                let mut seen = BTreeSet::new();
+                validate_intra_pairs(&self.intra_pairs, site_count, |a, b| seen.insert((a, b)))?;
             }
         }
         Ok(())
@@ -504,6 +518,38 @@ impl MolecularSystem {
             evaluation_mode,
         })
     }
+}
+
+fn validate_ligand_sites(
+    sites: &[XsSiteTemplate],
+    profile: ScoringProfileId,
+    atom_count: usize,
+    mut mark_seen: impl FnMut(usize) -> bool,
+) -> Result<(), EvalError> {
+    for site in sites {
+        site.validate(profile)?;
+        if site.atom_index >= atom_count || !mark_seen(site.atom_index) {
+            return Err(EvalError::InvalidInput(
+                "ligand site atom indices must be unique and in range",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_intra_pairs(
+    intra_pairs: &[(usize, usize)],
+    site_count: usize,
+    mut mark_seen: impl FnMut(usize, usize) -> bool,
+) -> Result<(), EvalError> {
+    for &(a, b) in intra_pairs {
+        if a >= b || b >= site_count || !mark_seen(a, b) {
+            return Err(EvalError::InvalidInput(
+                "intramolecular pairs must be unique, in range and ordered a < b",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Both sites and the weights have been validated, and pose coordinates are
@@ -2178,5 +2224,249 @@ mod tests {
         let e2 = fast.evaluate(&z, &mut g2).unwrap();
         assert_ne!(e0, e1);
         assert_eq!((e1.to_bits(), &g1), (e2.to_bits(), &g2));
+    }
+
+    /// Reference `BTreeSet` validation matching the original implementation
+    /// order and error messages verbatim.
+    fn reference_validate(system: &MolecularSystem) -> Result<(), EvalError> {
+        system.search_box.validate()?;
+        system.scorer.validate_weights()?;
+        if system.scoring_profile() != ScoringProfileId::Vina
+            && system.scorer.weights
+                != VinaWeights::from(profile_for(system.scoring_profile()).weights())
+        {
+            return Err(EvalError::InvalidInput(
+                "scorer weights disagree with the pinned weights of the scoring profile",
+            ));
+        }
+        if system.receptor_sites.is_empty() || system.ligand_sites.is_empty() {
+            return Err(EvalError::InvalidInput(
+                "receptor and ligand each need at least one XS site",
+            ));
+        }
+        for (position, site) in &system.receptor_sites {
+            if !position.is_finite() {
+                return Err(EvalError::NonFinite("receptor coordinates"));
+            }
+            site.validate(system.scoring_profile())?;
+        }
+        let mut atoms = BTreeSet::new();
+        for site in &system.ligand_sites {
+            site.validate(system.scoring_profile())?;
+            if site.atom_index >= system.kinematics.reference_coords().len()
+                || !atoms.insert(site.atom_index)
+            {
+                return Err(EvalError::InvalidInput(
+                    "ligand site atom indices must be unique and in range",
+                ));
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        for &(a, b) in &system.intra_pairs {
+            if a >= b || b >= system.ligand_sites.len() || !pairs.insert((a, b)) {
+                return Err(EvalError::InvalidInput(
+                    "intramolecular pairs must be unique, in range and ordered a < b",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn sized_system(
+        atom_count: usize,
+        site_indices: &[usize],
+        intra_pairs: Vec<(usize, usize)>,
+    ) -> MolecularSystem {
+        let site =
+            |index| XsSiteTemplate::from_type_id(index, (index % XS_TYPE_COUNT) as u8).unwrap();
+        let coords: Vec<Vec3> = (0..atom_count)
+            .map(|i| Vec3::new(i as f64 * 0.5, 0.0, 0.0))
+            .collect();
+        MolecularSystem {
+            receptor_sites: vec![(Vec3::new(0.0, 4.0, 0.0), site(0))],
+            ligand_sites: site_indices.iter().copied().map(site).collect(),
+            intra_pairs,
+            kinematics: MolecularKinematics::new(coords, Vec3::ZERO, vec![]).unwrap(),
+            scorer: VinaPairScorer::default(),
+            search_box: SearchBox::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn validate_matches_btreeset_reference_across_mask_boundaries_and_precedence() {
+        // Valid systems at and around the 64-bit mask boundary, including mixed
+        // sparse-atoms / mask-pairs (atom_count > 64, site_count <= 64).
+        for (atom_count, site_count) in [
+            (1, 1),
+            (2, 2),
+            (63, 63),
+            (64, 64),
+            (65, 64),
+            (65, 65),
+            (70, 64),
+            (70, 66),
+        ] {
+            let indices: Vec<usize> = (0..site_count).map(|i| atom_count - 1 - i).collect();
+            let mut full_pairs = Vec::new();
+            for a in 0..site_count {
+                for b in (a + 1)..site_count {
+                    full_pairs.push((a, b));
+                }
+            }
+            for pairs in [
+                Vec::new(),
+                full_pairs.clone(),
+                full_pairs.into_iter().rev().collect(),
+            ] {
+                let sys = sized_system(atom_count, &indices, pairs);
+                assert_eq!(sys.validate(), reference_validate(&sys));
+                assert_eq!(sys.validate(), Ok(()));
+            }
+        }
+
+        // Boundary duplicates, out-of-range indices, and malformed pairs for both
+        // fast-path (<= 64) and sparse-fallback (> 64) regimes.
+        for n in [1usize, 2, 63, 64, 65, 66] {
+            let valid_indices: Vec<usize> = (0..n).collect();
+            let base = sized_system(n, &valid_indices, vec![]);
+
+            // Duplicate atom index at start, end, and non-adjacent positions.
+            if n >= 2 {
+                for (dst, src) in [(1, 0), (n - 1, 0), (n - 1, n - 2)] {
+                    let mut sys = base.clone();
+                    sys.ligand_sites[dst].atom_index = sys.ligand_sites[src].atom_index;
+                    assert_eq!(sys.validate(), reference_validate(&sys));
+                    assert!(sys.validate().is_err());
+                }
+            }
+
+            // Out-of-range atom indices.
+            for bad_index in [n, n + 1, usize::MAX] {
+                let mut sys = base.clone();
+                sys.ligand_sites[n - 1].atom_index = bad_index;
+                assert_eq!(sys.validate(), reference_validate(&sys));
+                assert!(sys.validate().is_err());
+            }
+
+            // More ligand sites than reference atoms (e.g. 65 sites with 64 atoms).
+            let mut extra_site = base.clone();
+            extra_site
+                .ligand_sites
+                .push(XsSiteTemplate::from_type_id(0, 0).unwrap());
+            assert_eq!(extra_site.validate(), reference_validate(&extra_site));
+            assert!(extra_site.validate().is_err());
+
+            // Error precedence: invalid site template must beat duplicate/out-of-range
+            // atom index on the same site, and ligand atom error must beat pair error.
+            let mut site_precedence = base.clone();
+            site_precedence.ligand_sites[n - 1].atom_index = usize::MAX;
+            site_precedence.ligand_sites[n - 1].xs_type_id = XS_TYPE_COUNT as u8;
+            site_precedence.intra_pairs = vec![(0, 0)];
+            assert_eq!(
+                site_precedence.validate(),
+                reference_validate(&site_precedence)
+            );
+            assert_eq!(
+                site_precedence.validate(),
+                Err(EvalError::InvalidInput("unknown XS type ID"))
+            );
+
+            let mut radius_precedence = base.clone();
+            radius_precedence.ligand_sites[n - 1].atom_index = 0;
+            radius_precedence.ligand_sites[n - 1].radius_angstrom = 99.0;
+            radius_precedence.intra_pairs = vec![(0, 0)];
+            assert_eq!(
+                radius_precedence.validate(),
+                reference_validate(&radius_precedence)
+            );
+            assert_eq!(
+                radius_precedence.validate(),
+                Err(EvalError::InvalidInput(
+                    "XS site parameters disagree with their XS type ID"
+                ))
+            );
+
+            let mut atom_before_pair = base.clone();
+            atom_before_pair.ligand_sites[0].atom_index = n;
+            atom_before_pair.intra_pairs = vec![(0, 0)];
+            assert_eq!(
+                atom_before_pair.validate(),
+                reference_validate(&atom_before_pair)
+            );
+            assert_eq!(
+                atom_before_pair.validate(),
+                Err(EvalError::InvalidInput(
+                    "ligand site atom indices must be unique and in range"
+                ))
+            );
+
+            // Pair edge cases: self, reversed, out-of-range, and duplicate pairs.
+            let mut bad_pairs = vec![
+                vec![(0, 0)],
+                vec![(n - 1, n - 1)],
+                vec![(0, n)],
+                vec![(n - 1, n)],
+                vec![(usize::MAX, usize::MAX)],
+            ];
+            if n >= 2 {
+                bad_pairs.push(vec![(1, 0)]);
+                bad_pairs.push(vec![(n - 1, n - 2)]);
+                bad_pairs.push(vec![(0, 1), (0, 1)]);
+                bad_pairs.push(vec![(0, n - 1), (0, n - 1)]);
+                bad_pairs.push(vec![(n - 2, n - 1), (n - 2, n - 1)]);
+            }
+            if n >= 3 {
+                bad_pairs.push(vec![(0, n - 1), (1, 2), (0, n - 1)]);
+            }
+            for pairs in bad_pairs {
+                let mut sys = base.clone();
+                sys.intra_pairs = pairs;
+                assert_eq!(sys.validate(), reference_validate(&sys));
+                assert_eq!(
+                    sys.validate(),
+                    Err(EvalError::InvalidInput(
+                        "intramolecular pairs must be unique, in range and ordered a < b"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_matches_btreeset_reference_on_deterministic_fuzz() {
+        let mut state = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let sizes = [1usize, 3, 16, 63, 64, 65, 72];
+        for case in 0..200 {
+            let atom_count = sizes[(next_u64() as usize) % sizes.len()];
+            let site_count = 1 + (next_u64() as usize) % (atom_count + 2);
+            let mut indices = Vec::with_capacity(site_count);
+            for i in 0..site_count {
+                let idx = if case % 3 == 0 && i < atom_count {
+                    i
+                } else {
+                    (next_u64() as usize) % (atom_count + 2)
+                };
+                indices.push(idx);
+            }
+            let pair_count = (next_u64() as usize) % 24;
+            let mut pairs = Vec::with_capacity(pair_count);
+            for _ in 0..pair_count {
+                let a = (next_u64() as usize) % (site_count + 2);
+                let b = (next_u64() as usize) % (site_count + 2);
+                pairs.push((a, b));
+            }
+            let mut sys = sized_system(atom_count, &indices, pairs);
+            if case % 17 == 0 {
+                let bad_pos = (next_u64() as usize) % sys.ligand_sites.len();
+                sys.ligand_sites[bad_pos].radius_angstrom = -1.0;
+            }
+            assert_eq!(sys.validate(), reference_validate(&sys), "case {case}");
+        }
     }
 }
