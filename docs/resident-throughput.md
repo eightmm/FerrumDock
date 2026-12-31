@@ -23,6 +23,38 @@ identity reset. None reaches the 15% kernel-time gate. Fixture agreement
 does not prove general FP32 equivalence, sustained speed or atomic-path
 determinism. No bundled kernel or default change.
 
+`dexp2-scale1` tested `full_exp` end to end with four receptors, depth 8,
+workspace reuse on and staged-only workspace off. After 32-task AB warmup
+and 64-task ABBA, five crossover blocks of 1,000 tasks gave 45.50 → 50.82
+tasks/s (21.98 → 19.68 ms/task amortized). Paired gain +11.80% [11.62,
+12.02], 10/10 wins; snapshot wait −20.42%, selection +0.01%. All 20,320
+rows matched reference effort, pose and artifact signatures; each 1,000
+had 2,044,349,731 evaluations and 3,000 stored poses. SM clocks were
+higher for the candidate in all ten pairs. This is a same-roster repeat,
+not 20,320 distinct ligands or a clock-controlled sustained result.
+
+`rankstep1-scale1` used the same protocol against stock. Reference
+signatures matched across 20,320 rows. At 1,000 tasks: 45.44 → 51.00
+tasks/s (22.01 → 19.61 ms/task amortized), paired +11.80% [11.55, 12.34],
+10/10 wins; snapshot wait −21.78%, selection +0.11%. Again the candidate
+had higher SM clocks in every pair. Separate comparisons against stock do
+not establish a gain from index stepping over `full_exp`.
+
+## Stock repeatability diagnostic (2027-01-01)
+
+`many-first1` used stock PTX, Warp4, 1STP and 10GS, seeds 42/44, eight
+initialization/proposal/local-cap settings, widths 32 and 1,024, and 12
+fresh initializations per cell on reused workspaces. Compare each repeat
+with the first within the same cell and accumulation path. At width 1,024
+atomic differed in 11/352 comparisons, **all against one first launch**:
+10GS, seed 42, four initialization attempts allowed, four proposals,
+local cap 180, budget 900 per chain. Only chain 1,023 changed snapshot
+hash. Aggregate evaluations were 844,161 first vs 844,189 thereafter;
+iterations 266,103 vs 266,062; best feasible chain remained 102. This
+is one outlying launch, not 11 independent failures. Atomic width 32
+and both ordered paths at both widths had 0/352 differences each. This
+does not locate the first divergent operation or prove determinism.
+
 ## Recovery and isolated controls (2027-01-01)
 
 `recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
@@ -108,6 +140,16 @@ throughput 45.24 to 50.06/s (22.105 to 19.978 ms/task equivalent), paired
 +10.54% (five-block bootstrap +9.88 to +11.16%, 10/10). The separate
 four-fixture kernel time fell 8.50% (`jg1-live1`). Not sustained performance
 or an approved change to the bundled PTX.
+
+`re10-guard1` kept that reuse-on configuration. Separate 32-task warm-up
+per arm, then 10k ABBA: 47.69, 52.54, 52.68, 47.65 tasks/s. Median rates
+47.67 → 52.61/s (20.98 → 19.01 ms/task equivalent), paired +10.38%
+(+10.19%, +10.56%; two pairs, no confidence interval). Snapshot wait fell
+19.50% while candidate selection rose 1.81%. All 40,064 records matched
+reference signatures, with 20,447,882,825 evaluations and 30,000 stored
+poses per 10k run. Median sampled SM clocks were 1,987, 2,032, 2,025,
+1,980 MHz respectively. This compares a compound kernel against stock,
+not the incremental contribution of the bound or a sustained-speed test.
 
 `tight-live1` evaluated a **different**, default-coefficient-only bound
 without skipping any pair calculation. On 1k tasks, 490,687,510 of
@@ -420,6 +462,9 @@ sustained result. Keep the separate staged-only reversal below visible.
 `rad100-live2` (2027-01-01) extended **reuse on**, depth 8, to one
 100k A/B pair on the RTX PRO 6000 Blackwell Max-Q. Same `ff2fd164` host,
 stock embedded PTX then private `radial1_both`, separate 32-task pilots.
+The candidate combines radial replay and changed pair scratch indexing
+with BFGS layout, scratch reuse, norm and dot changes. This comparison
+does not isolate the effect of radial staging.
 Screen wall including DB publication: 2,116.812 → 1,973.621 s, **47.24 →
 50.67 tasks/s** (+7.26%, saving 143.19 s), 21.17 → 19.74 ms/task
 amortized. Excludes input preparation and independent replay. Both arms
