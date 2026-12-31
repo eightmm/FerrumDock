@@ -1933,19 +1933,25 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
     }
     let atoms = ordered[0].heavy_coords().len();
     let validated_group = clustering_group(&config.metric, atoms)?;
-    let (retained, _) =
+    let retained =
         cluster_top_k_inner(ordered, all_ordinary, atoms, config, validated_group, false)?;
-    Ok(retained)
+    Ok(retained.refs.into_iter().cloned().collect())
 }
 
-fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
-    mut ordered: Vec<&T>,
+struct RetainedCluster<'a, T> {
+    refs: Vec<&'a T>,
+    coords: Vec<&'a [Vec3]>,
+    bounds: Vec<PoseBounds>,
+}
+
+fn cluster_top_k_inner<'a, T: DiversePoseCandidate>(
+    mut ordered: Vec<&'a T>,
     all_ordinary: bool,
     atoms: usize,
     config: &ClusteringConfig,
     validated_group: Option<&AutomorphismGroup>,
     want_bounds: bool,
-) -> Result<(Vec<T>, Vec<PoseBounds>), RmsdError> {
+) -> Result<RetainedCluster<'a, T>, RmsdError> {
     let n_f = atoms as f64;
     let limit = exact_threshold_sq_cutoff(config.rmsd_cutoff, n_f);
     let with_radius = validated_group.is_some();
@@ -2076,8 +2082,11 @@ fn cluster_top_k_inner<T: Clone + DiversePoseCandidate>(
         }
     }
     ordered.truncate(retained_coords.len());
-    let retained = ordered.into_iter().cloned().collect();
-    Ok((retained, retained_bounds))
+    Ok(RetainedCluster {
+        refs: ordered,
+        coords: retained_coords,
+        bounds: retained_bounds,
+    })
 }
 
 /// Like [`cluster_top_k`], returning each retained representative alongside
@@ -2107,14 +2116,24 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
         && support_rmsd_cutoff.is_finite()
         && support_rmsd_cutoff > 1e-150;
     let with_radius = validated_group.is_some();
-    let (kept, mut rep_bounds) = if ordered.len() < 2 || config.max_modes == 1 {
-        let rep = ordered[0].clone();
+    let RetainedCluster {
+        refs: kept,
+        coords: rep_coords,
+        bounds: mut rep_bounds,
+    } = if ordered.len() < 2 || config.max_modes == 1 {
+        let mut ordered = ordered;
+        ordered.truncate(1);
+        let rep = ordered[0];
         let bounds = if use_support_bounds && all_ordinary {
             vec![PoseBounds::from_coords(rep.heavy_coords(), with_radius)]
         } else {
             Vec::new()
         };
-        (vec![rep], bounds)
+        RetainedCluster {
+            refs: ordered,
+            coords: vec![rep.heavy_coords()],
+            bounds,
+        }
     } else {
         cluster_top_k_inner(
             ordered,
@@ -2150,9 +2169,15 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
             } else {
                 (1u64 << kept.len()) - 1
             };
-            let mut seen_mask = vec![0u64; max_cid + 1];
-            let mut counts = vec![0usize; kept.len()];
-            let mut rep_coords: Vec<&[Vec3]> = Vec::with_capacity(kept.len());
+            let mut small = [0u64; 64];
+            let mut large;
+            let seen_mask = if max_cid < small.len() {
+                &mut small[..]
+            } else {
+                large = vec![0u64; max_cid + 1];
+                &mut large[..]
+            };
+            let mut counts = [0usize; 64];
             for (ri, rep) in kept.iter().enumerate() {
                 let cid = rep.tie_break_key().0;
                 let bit = 1u64 << ri;
@@ -2160,7 +2185,6 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                     seen_mask[cid] |= bit;
                     counts[ri] += 1;
                 }
-                rep_coords.push(rep.heavy_coords());
             }
             let disabled = PoseBounds {
                 centroid: CentroidBound::DISABLED,
@@ -2209,7 +2233,11 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                     }
                 }
             }
-            return Ok(kept.into_iter().zip(counts).collect());
+            return Ok(kept
+                .into_iter()
+                .cloned()
+                .zip(counts.iter().copied())
+                .collect());
         }
     }
     let mut chain_set = std::collections::BTreeSet::new();
@@ -2228,7 +2256,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
     for (ri, rep) in kept.into_iter().enumerate() {
         chain_set.clear();
         chain_set.insert(rep.tie_break_key().0);
-        let rep_coords = rep.heavy_coords();
+        let rep_coords = rep_coords[ri];
         let rep_ord = all_ordinary || ordinary_rmsd_coords(rep_coords);
         let rb = rep_bounds.get(ri).unwrap_or(&disabled);
         for cand in candidates {
@@ -2258,7 +2286,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                 chain_set.insert(cid);
             }
         }
-        out.push((rep, chain_set.len()));
+        out.push((rep.clone(), chain_set.len()));
     }
     Ok(out)
 }
@@ -4027,5 +4055,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn support_counting_preserves_ids_and_counts_across_chain_mask_tiers_and_edges() {
+        let sym = RmsdMetric::SymmetryAware(AutomorphismGroup {
+            atom_count: 2,
+            permutations: vec![vec![0, 1], vec![1, 0]],
+            exact: true,
+        });
+        let pose = |id: u64, chain: usize, energy: f64, x0: f64, x1: f64| DummyCandidate {
+            id,
+            chain,
+            prop: id as usize,
+            energy,
+            coords: vec![Vec3::new(x0, 0.0, 0.0), Vec3::new(x1, 0.0, 0.0)],
+        };
+        let naive_support = |cands: &[DummyCandidate],
+                             kept: &[DummyCandidate],
+                             metric: &RmsdMetric,
+                             sup_cut: f64| {
+            kept.iter()
+                .map(|rep| {
+                    let mut chains = BTreeSet::new();
+                    chains.insert(rep.chain);
+                    for c in cands {
+                        if compute_rmsd(&c.coords, &rep.coords, metric)
+                            .unwrap()
+                            .rmsd_angstrom
+                            < sup_cut
+                        {
+                            chains.insert(c.chain);
+                        }
+                    }
+                    chains.len()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Exercise every seen_mask storage boundary:
+        //   0, 63 -> 64-entry stack tier
+        //   64 through 65_535 -> dense heap Vec tier
+        //   65_536 -> BTreeSet fallback tier
+        for max_cid in [0usize, 63, 64, 1023, 1024, 65_535, 65_536] {
+            let other_cid = max_cid.saturating_sub(1);
+            let cands = vec![
+                pose(10, max_cid, -5.0, 0.0, 4.0),
+                pose(11, other_cid, -4.5, 4.5, 0.2), // symmetry-near pose 10, direct-far
+                pose(12, max_cid, -4.0, 0.3, 4.1),   // duplicate chain of pose 10
+                pose(13, 0, -3.0, 10.0, 14.0),       // distinct cluster
+            ];
+            for metric in [RmsdMetric::DirectAtomOrder, sym.clone()] {
+                for (max_modes, rmsd_cutoff) in [(1, 2.0), (9, 2.0), (9, 0.0)] {
+                    let cfg = ClusteringConfig {
+                        rmsd_cutoff,
+                        max_modes,
+                        energy_window: None,
+                        metric: metric.clone(),
+                    };
+                    let plain = cluster_top_k(&cands, &cfg).unwrap();
+                    let sup = cluster_top_k_with_support(&cands, &cfg, 2.0).unwrap();
+                    let want_sup = naive_support(&cands, &plain, &metric, 2.0);
+                    assert_eq!(
+                        sup.iter().map(|(c, n)| (c.id, *n)).collect::<Vec<_>>(),
+                        plain
+                            .iter()
+                            .zip(want_sup)
+                            .map(|(c, n)| (c.id, n))
+                            .collect::<Vec<_>>(),
+                        "max_cid={max_cid} metric={} max_modes={max_modes} rmsd_cutoff={rmsd_cutoff}",
+                        metric.metric_name()
+                    );
+                }
+            }
+        }
+
+        // Single-candidate input and non-ordinary (> 1e100) coordinates.
+        let single = vec![pose(7, 42, -1.0, 0.0, 1.0)];
+        let single_cfg = ClusteringConfig {
+            rmsd_cutoff: 2.0,
+            max_modes: 9,
+            energy_window: None,
+            metric: sym.clone(),
+        };
+        let single_sup = cluster_top_k_with_support(&single, &single_cfg, 2.0).unwrap();
+        assert_eq!(single_sup.len(), 1);
+        assert_eq!((single_sup[0].0.id, single_sup[0].1), (7, 1));
+
+        let extreme = vec![
+            pose(0, 10, -2.0, 1e120, 1e120),
+            pose(1, 11, -1.5, 1e120, 1e120),
+            pose(2, 12, -1.0, -1e120, -1e120),
+        ];
+        let ext_cfg = ClusteringConfig {
+            rmsd_cutoff: 2.0,
+            max_modes: 9,
+            energy_window: None,
+            metric: RmsdMetric::DirectAtomOrder,
+        };
+        let ext_plain = cluster_top_k(&extreme, &ext_cfg).unwrap();
+        let ext_sup = cluster_top_k_with_support(&extreme, &ext_cfg, 2.0).unwrap();
+        assert_eq!(
+            ext_sup.iter().map(|(c, n)| (c.id, *n)).collect::<Vec<_>>(),
+            vec![(0, 2), (2, 1)]
+        );
+        assert_eq!(
+            ext_plain.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
     }
 }
