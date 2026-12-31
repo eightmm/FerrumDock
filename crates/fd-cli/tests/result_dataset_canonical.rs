@@ -23,6 +23,55 @@ use codec::Chunk;
 mod scratch;
 use scratch::Scratch;
 
+/// Isolate row decoding from Parquet, validation, and filesystem time. This
+/// synthetic table repeats IDs deliberately; it is not a valid docking run.
+#[test]
+fn pose_decode_preserves_coordinate_bits_across_sliced_batches() {
+    let mut input = fixture::chunk();
+    let mut pose = input.poses[0].clone();
+    pose.record.atom_count = 50;
+    pose.record.coordinates_xyz = pose.record.coordinates_xyz.repeat(25);
+    input.poses = vec![pose; 257];
+    let batches = input
+        .table_batches(TableKind::Poses, fixture::RUN, "000000")
+        .unwrap();
+    let slices: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let mid = batch.num_rows() / 2;
+            [
+                batch.slice(0, mid),
+                batch.slice(mid, batch.num_rows() - mid),
+            ]
+        })
+        .collect();
+    let decode = || {
+        let mut decoded = Chunk::default();
+        for batch in &slices {
+            decoded
+                .push_batch(TableKind::Poses, batch, "000000")
+                .unwrap();
+        }
+        decoded
+    };
+    let output = decode();
+    assert_eq!(output.poses.len(), input.poses.len());
+    for (got, want) in output.poses.iter().zip(&input.poses) {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&got.record.coordinates_xyz),
+            bits(&want.record.coordinates_xyz)
+        );
+    }
+    if std::env::var_os("FD_BENCH_POSE_DECODE").is_some() {
+        let start = std::time::Instant::now();
+        for _ in 0..40 {
+            std::hint::black_box(decode());
+        }
+        eprintln!("pose_decode_10280_ns={}", start.elapsed().as_nanos());
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {

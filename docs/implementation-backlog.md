@@ -356,6 +356,28 @@ cases in the exported union but no net Top-9 benefit from common direct
 ranking. Keep this separate from GPU-resident search; confirm on additional
 seeds before changing candidate selection or allocating more replicas.
 
+### CH95–99 verification and canonical readback — 2026-12-31
+
+- CH95: hidden MSE chain controls reproduced false independence on either
+  side. Read both protein record types on the verified bytes. The sealed
+  PB308 prepared overlap report remained identical; this is not blind data.
+- CH97: reject workspace splits/exact retries unless explicitly checking
+  recovery. Archived 42-run replay: 51,000 task rows, no OOM counters set.
+- CH99: reject missing/altered Top8000 license, README or checksum inventory
+  despite regenerated package checksums (12 negative controls, two layouts).
+  Two existing local archives passed the new check, not a second-host test.
+- Canonical result codec: move list children and transpose columns without
+  cloning nested cells. Keep schema-driven decoding and all null checks rather
+  than adding four parallel decoders. Release `result_dataset_canonical`
+  `pose_decode_preserves_coordinate_bits_across_sliced_batches` with
+  `FD_BENCH_POSE_DECODE=1`: 40 decodes of 257 synthetic 50-atom rows per
+  process, two slices per Arrow batch, after an untimed decode. Pinned one CPU, one
+  warmup process per build, ABBABAABABBABAABABBA, 10 adjacent pairs; 10,000
+  four-run block resamples, seed 20261226. Median elapsed 51.53 → 31.06 ms
+  (paired −39.81%, 95% interval −40.73 to −39.55); repeat 50.91 → 30.86 ms
+  (−39.49%, −39.79 to −39.36). Both 10/10 wins. Repeated IDs, decode and
+  drop only: excludes Parquet, validation, file output, and docking.
+
 ### CH73 and CH99 verification — 2026-12-30
 
 `strict_traces.py` now checks each of eight C++ chain footers against the

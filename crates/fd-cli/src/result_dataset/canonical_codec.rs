@@ -376,6 +376,20 @@ fn downcast<'a, T: 'static>(a: &'a dyn Array, f: &Field) -> Result<&'a T> {
         .ok_or_else(|| format!("column {} has the wrong physical type", f.name).into())
 }
 
+/// Move nested cells once, without duplicating list and string allocations.
+fn rows_from_columns(n: usize, columns: Vec<Vec<V>>) -> Result<Vec<Vec<V>>> {
+    let mut rows: Vec<_> = (0..n).map(|_| Vec::with_capacity(columns.len())).collect();
+    for column in columns {
+        if column.len() != n {
+            return fail("unexpected column length");
+        }
+        for (row, value) in rows.iter_mut().zip(column) {
+            row.push(value);
+        }
+    }
+    Ok(rows)
+}
+
 /// Read the values of one registry field.
 pub fn read(f: &Field, a: &dyn Array) -> Result<Vec<V>> {
     let n = a.len();
@@ -413,7 +427,7 @@ pub fn read(f: &Field, a: &dyn Array) -> Result<Vec<V>> {
             .to_vec()),
         DataType::List(item) => {
             let x = downcast::<ListArray>(a, f)?;
-            let children = read(item, x.values().as_ref())?;
+            let mut children = read(item, x.values().as_ref())?;
             let offsets = x.value_offsets();
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
@@ -425,11 +439,16 @@ pub fn read(f: &Field, a: &dyn Array) -> Result<Vec<V>> {
                     usize::try_from(offsets[i])?,
                     usize::try_from(offsets[i + 1])?,
                 );
+                // Arrow list ranges are disjoint. Use absolute offsets even
+                // for slices and null parents with nonempty child spans.
+                let range = children
+                    .get_mut(start..end)
+                    .ok_or("list offsets exceed values")?;
                 out.push(V::List(
-                    children
-                        .get(start..end)
-                        .ok_or("list offsets exceed values")?
-                        .to_vec(),
+                    range
+                        .iter_mut()
+                        .map(|v| std::mem::replace(v, V::Null))
+                        .collect(),
                 ));
             }
             out
@@ -444,8 +463,9 @@ pub fn read(f: &Field, a: &dyn Array) -> Result<Vec<V>> {
                 .zip(x.columns())
                 .map(|(field, column)| read(field, column.as_ref()))
                 .collect::<Result<Vec<_>>>()?;
-            (0..n)
-                .map(|i| V::Struct(columns.iter().map(|c| c[i].clone()).collect()))
+            rows_from_columns(n, columns)?
+                .into_iter()
+                .map(V::Struct)
                 .collect()
         }
     })
@@ -463,9 +483,7 @@ pub fn decode(kind: TableKind, batch: &RecordBatch) -> Result<Vec<Vec<V>>> {
         .zip(batch.columns())
         .map(|(f, a)| read(f, a.as_ref()))
         .collect::<Result<Vec<_>>>()?;
-    Ok((0..batch.num_rows())
-        .map(|i| columns.iter().map(|c| c[i].clone()).collect())
-        .collect())
+    rows_from_columns(batch.num_rows(), columns)
 }
 
 // --------------------------------------------------------------- row types
@@ -1518,6 +1536,30 @@ pub mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliced_lists_use_absolute_offsets_and_validate_required_children() {
+        let field = rs::table(TableKind::Poses)
+            .fields
+            .iter()
+            .find(|f| f.name == "coordinates_xyz")
+            .unwrap();
+        let array = ListArray::from_iter_primitive::<arrow_array::types::Float64Type, _, _>([
+            Some(vec![Some(4.0), Some(5.0)]),
+            Some(vec![]),
+            Some(vec![Some(-0.0)]),
+        ]);
+        let decoded = read(field, &array.slice(1, 2)).unwrap();
+        assert!(matches!(&decoded[0], V::List(v) if v.is_empty()));
+        assert!(
+            matches!(&decoded[1], V::List(v) if matches!(v.as_slice(), [V::Float64(x)] if x.to_bits() == (-0.0f64).to_bits()))
+        );
+        let invalid = ListArray::from_iter_primitive::<arrow_array::types::Float64Type, _, _>([
+            Some(vec![None]),
+        ]);
+        assert!(read(field, &invalid).is_err());
+        assert!(rows_from_columns(1, vec![vec![]]).is_err());
+    }
 
     #[test]
     fn fixture_is_valid_and_round_trips_through_arrow() {
