@@ -81,8 +81,19 @@ fn workspace_profile_merges_attempts_but_not_overlapping_owner_peaks() {
 
 #[test]
 fn idle_workspace_selection_never_crosses_staging_modes() {
-    // (charged bytes, has pair stage)
-    let idle = [(100, false), (130, true), (120, true), (90, false)];
+    let entry = |bytes, storage, staged| IdleWorkspace {
+        bytes,
+        storage,
+        workspace: staged,
+    };
+    let idle = [
+        entry(100, ResidentWorkspaceStorage::Ordinary, false),
+        entry(130, ResidentWorkspaceStorage::Ordered, true),
+        entry(120, ResidentWorkspaceStorage::Ordered, true),
+        entry(90, ResidentWorkspaceStorage::Ordinary, false),
+        entry(115, ResidentWorkspaceStorage::StagedOpt00, true),
+        entry(125, ResidentWorkspaceStorage::StagedOpt00, true),
+    ];
     let select = |trial, required, group, slack, fits: bool| {
         select_idle_workspace(
             &idle,
@@ -95,15 +106,178 @@ fn idle_workspace_selection_never_crosses_staging_modes() {
         )
     };
     let ordered = ResidentTrial::Ordered;
+    let staged = ResidentTrial::StagedOpt00;
     assert_eq!(select(ResidentTrial::Standard, 90, 200, 100, true), Some(3));
     assert_eq!(select(ordered, 90, 200, 100, true), Some(2));
+    assert_eq!(select(staged, 90, 200, 100, true), Some(4));
     assert_eq!(select(ResidentTrial::Standard, 101, 200, 100, true), None);
     assert_eq!(select(ordered, 125, 200, 100, true), Some(1));
+    assert_eq!(select(staged, 120, 200, 100, true), Some(5));
+    // Ordered and StagedOpt00 both report pair staging, yet never cross-reuse.
+    let staged_only = [entry(115, ResidentWorkspaceStorage::StagedOpt00, true)];
+    assert_eq!(
+        select_idle_workspace(&staged_only, ordered, 90, 200, 100, |s| *s, |_| true),
+        None
+    );
+    let ordered_only = [entry(120, ResidentWorkspaceStorage::Ordered, true)];
+    assert_eq!(
+        select_idle_workspace(&ordered_only, staged, 90, 200, 100, |s| *s, |_| true),
+        None
+    );
     // Capacity, group budget, wave slack and ligand fit still apply.
     assert_eq!(select(ordered, 131, 200, 100, true), None);
+    assert_eq!(select(staged, 126, 200, 100, true), None);
     assert_eq!(select(ordered, 90, 119, 100, true), None);
     assert_eq!(select(ordered, 90, 200, 29, true), None);
     assert_eq!(select(ordered, 90, 200, 100, false), None);
+}
+
+#[test]
+fn staged_opt00_estimates_buckets_and_oom_retry_match_fd_cuda() {
+    let staged = ResidentTrial::StagedOpt00;
+    let ordered = ResidentTrial::Ordered;
+    assert_eq!(
+        staged.mapping(),
+        "ordered-pair-staged-opt00-warp4-per-chain"
+    );
+    assert_ne!(staged.mapping(), ordered.mapping());
+
+    // Small-atom bucket (<=64 atoms) omits per-chain global atom scratch.
+    let chains = 64;
+    let small_atoms = 30;
+    let staged_small = staged
+        .estimate_workspace_device_bytes(chains, small_atoms, 6, 60, 128)
+        .unwrap();
+    let ordered_small = ordered
+        .estimate_workspace_device_bytes(chains, small_atoms, 6, 60, 128)
+        .unwrap();
+    assert_eq!(
+        staged_small,
+        GpuMcWorkspace::estimate_staged_opt00_bytes(chains, small_atoms, 6, 60, 128).unwrap()
+    );
+    let saved_scratch =
+        u64::try_from((chains * small_atoms - 1) * 2 * size_of::<fd_cuda::FdVec3F32>()).unwrap();
+    assert_eq!(ordered_small - staged_small, saved_scratch);
+
+    // Above 64 atoms, staged OPT00 matches ordered storage exactly.
+    let large_atoms = 65;
+    assert_eq!(
+        staged.estimate_workspace_device_bytes(chains, large_atoms, 6, 60, 128),
+        ordered.estimate_workspace_device_bytes(chains, large_atoms, 6, 60, 128)
+    );
+    assert!(staged
+        .estimate_workspace_device_bytes(usize::MAX, 1, 0, 1, 1)
+        .is_none());
+
+    // Bucket planning uses staged OPT00 estimates and stays within the <=64 atom bucket.
+    let actual = [30, 6, 60, 128];
+    let expected_bucket = [32, 8, 128, 256];
+    let bucket_bytes = staged
+        .estimate_workspace_device_bytes(
+            chains,
+            expected_bucket[0],
+            expected_bucket[1],
+            expected_bucket[2],
+            expected_bucket[3],
+        )
+        .unwrap();
+    let ordered_bucket_bytes = ordered
+        .estimate_workspace_device_bytes(
+            chains,
+            expected_bucket[0],
+            expected_bucket[1],
+            expected_bucket[2],
+            expected_bucket[3],
+        )
+        .unwrap();
+    assert!(bucket_bytes < ordered_bucket_bytes);
+    assert_eq!(
+        plan_fresh_bucket(
+            staged,
+            true,
+            chains,
+            actual,
+            staged_small,
+            bucket_bytes,
+            bucket_bytes,
+            0,
+        ),
+        (Some(expected_bucket), bucket_bytes)
+    );
+    // Tight budget between exact and bucket falls back to exact capacity without error.
+    assert_eq!(
+        plan_fresh_bucket(
+            staged,
+            true,
+            chains,
+            actual,
+            staged_small,
+            bucket_bytes - 1,
+            bucket_bytes - 1,
+            0,
+        ),
+        (None, staged_small)
+    );
+    // Reuse disabled or Standard trial never requests a bucket.
+    assert_eq!(
+        plan_fresh_bucket(
+            staged,
+            false,
+            chains,
+            actual,
+            staged_small,
+            bucket_bytes,
+            bucket_bytes,
+            0,
+        ),
+        (None, staged_small)
+    );
+    assert_eq!(
+        plan_fresh_bucket(
+            ResidentTrial::Standard,
+            true,
+            chains,
+            actual,
+            staged_small,
+            ordered_bucket_bytes,
+            ordered_bucket_bytes,
+            0,
+        ),
+        (None, staged_small)
+    );
+
+    // Exact OOM retry after bucket allocation OOM charges staged exact bytes.
+    let mut resident = ContinuousResident::new(2);
+    let mut pool = ResidentPool {
+        enabled: true,
+        profile: true,
+        trial: staged,
+        ..Default::default()
+    };
+    let mut seen_caps = Vec::new();
+    let (ws, charged) = resident
+        .allocate_fresh(
+            &mut pool,
+            Some(expected_bucket),
+            staged_small,
+            bucket_bytes,
+            |cap| {
+                seen_caps.push(cap);
+                if cap.is_some() {
+                    Err(fd_cuda::CudaError::DriverCallFailed {
+                        fn_name: "cuMemAlloc_v2",
+                        code: 2,
+                    })
+                } else {
+                    Ok(99)
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(seen_caps, [Some(expected_bucket), None]);
+    assert_eq!((ws, charged), (99, staged_small));
+    assert_eq!(pool.workspace_oom_exact_retries, 1);
+    assert_eq!(pool.workspace_oom_splits, 0);
 }
 
 #[test]
@@ -161,9 +335,9 @@ fn screen_admission_adds_pair_staging_only_for_ordered_resident_mc() {
     )
     .unwrap();
     let mut prepared = PreparedDock::prepare(&cfg).unwrap();
-    assert!(!prepared.cfg.opt_ins.resident_pair_stage);
+    assert!(!prepared.cfg.opt_ins.resident_workspace_trial.is_ordered());
     let default = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
-    prepared.cfg.opt_ins.resident_pair_stage = true;
+    prepared.cfg.opt_ins.resident_workspace_trial = ResidentTrial::Ordered;
     let ordered = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
 
     let pairs = prepared.system.intra_pairs.len() as u64;
@@ -178,7 +352,7 @@ fn screen_admission_adds_pair_staging_only_for_ordered_resident_mc() {
     );
     prepared.cfg.exhaustiveness *= 2;
     let wide = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
-    prepared.cfg.opt_ins.resident_pair_stage = false;
+    prepared.cfg.opt_ins.resident_workspace_trial = ResidentTrial::Standard;
     let plain = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
     assert_eq!(
         wide.work.device_bytes,
@@ -188,6 +362,32 @@ fn screen_admission_adds_pair_staging_only_for_ordered_resident_mc() {
     println!("stage={stage} plan={plan} moving={moving}");
     assert_eq!(ordered.work.host_bytes, default.work.host_bytes);
     assert_eq!(ordered.budget, default.budget);
+
+    // Staged OPT00 matches ResidentTrial::StagedOpt00 estimator in both
+    // PreparedDock::cuda_workspace_device_bytes and screen::task_spec.
+    prepared.cfg.opt_ins.resident_workspace_trial = ResidentTrial::StagedOpt00;
+    let staged_ws = prepared.cuda_workspace_device_bytes().unwrap();
+    let expected_staged = ResidentTrial::StagedOpt00
+        .estimate_workspace_device_bytes(
+            prepared.cfg.exhaustiveness,
+            prepared.ligand.atoms.len(),
+            prepared.ligand.active_torsion_count,
+            moving as usize,
+            pairs as usize,
+        )
+        .unwrap();
+    assert_eq!(staged_ws, expected_staged);
+    let staged_spec = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
+    assert!(prepared.ligand.atoms.len() <= 64);
+    let saved_scratch = (prepared.cfg.exhaustiveness as u64 * prepared.ligand.atoms.len() as u64
+        - 1)
+        * (2 * size_of::<fd_cuda::FdVec3F32>() as u64);
+    assert_eq!(
+        wide.work.device_bytes - staged_spec.work.device_bytes,
+        saved_scratch
+    );
+    assert_eq!(staged_spec.work.host_bytes, plain.work.host_bytes);
+    assert_eq!(staged_spec.budget, plain.budget);
 }
 
 #[test]

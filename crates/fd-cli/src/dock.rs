@@ -734,8 +734,8 @@ pub(crate) struct SearchOptIns {
     pub(crate) device_diversity: bool,
     pub(crate) resident_csa: bool,
     pub(crate) resident_lga: bool,
-    /// Explicit ordered resident MC, whose workspace also holds pair staging.
-    pub(crate) resident_pair_stage: bool,
+    /// Trial used to charge resident workspace memory. Ragged MC has no pair stage.
+    pub(crate) resident_workspace_trial: ResidentTrial,
     /// Ordered mixed-ligand MC folds pairs in-loop; no staging buffer.
     pub(crate) ragged_ordered: bool,
     pub(crate) init_sampler: InitSamplerKind,
@@ -2969,11 +2969,19 @@ pub(crate) struct ResidentGroupInput<'a> {
 
 pub(crate) const DEFAULT_RESIDENT_STREAMS: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidentWorkspaceStorage {
+    Ordinary,
+    Ordered,
+    StagedOpt00,
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) enum ResidentTrial {
     #[default]
     Standard,
     Ordered,
+    StagedOpt00,
     Opt01 {
         history: u32,
         policy: fd_cuda::Opt01Trial,
@@ -2981,13 +2989,34 @@ pub(crate) enum ResidentTrial {
 }
 
 impl ResidentTrial {
-    /// Only the explicit ordered mode allocates and binds pair staging.
-    fn needs_pair_stage(self) -> bool {
-        matches!(self, Self::Ordered)
+    pub(crate) fn is_ordered(self) -> bool {
+        matches!(self, Self::Ordered | Self::StagedOpt00)
     }
 
-    /// Device bytes of the resident MC workspace [`Self::new_workspace`] builds.
-    fn estimate_workspace_device_bytes(
+    pub(crate) fn is_staged_opt00(self) -> bool {
+        matches!(self, Self::StagedOpt00)
+    }
+
+    pub(crate) fn storage(self) -> ResidentWorkspaceStorage {
+        match self {
+            Self::Standard | Self::Opt01 { .. } => ResidentWorkspaceStorage::Ordinary,
+            Self::Ordered => ResidentWorkspaceStorage::Ordered,
+            Self::StagedOpt00 => ResidentWorkspaceStorage::StagedOpt00,
+        }
+    }
+
+    /// Only the explicit ordered modes allocate and bind pair staging.
+    fn needs_pair_stage(self) -> bool {
+        self.is_ordered()
+    }
+
+    fn supports_capacity_bucket(self) -> bool {
+        self.is_ordered()
+    }
+
+    /// Device bytes of the resident MC workspace [`Self::new_workspace`] or
+    /// [`Self::new_workspace_with_capacity`] builds.
+    pub(crate) fn estimate_workspace_device_bytes(
         self,
         chains: usize,
         atoms: usize,
@@ -2995,12 +3024,41 @@ impl ResidentTrial {
         total_moving: usize,
         pairs: usize,
     ) -> Option<u64> {
-        let estimate = if self.needs_pair_stage() {
-            GpuMcWorkspace::estimate_ordered_workspace_device_bytes
-        } else {
-            GpuMcWorkspace::estimate_workspace_device_bytes
+        let estimate = match self.storage() {
+            ResidentWorkspaceStorage::Ordinary => GpuMcWorkspace::estimate_workspace_device_bytes,
+            ResidentWorkspaceStorage::Ordered => {
+                GpuMcWorkspace::estimate_ordered_workspace_device_bytes
+            }
+            ResidentWorkspaceStorage::StagedOpt00 => GpuMcWorkspace::estimate_staged_opt00_bytes,
         };
         estimate(chains, atoms, torsions, total_moving, pairs)
+    }
+
+    fn new_workspace_with_capacity(
+        self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: fd_cuda::FdVinaWeightsF32,
+        chains: usize,
+        capacity: Option<[usize; 4]>,
+    ) -> Result<GpuMcWorkspace, fd_cuda::CudaError> {
+        match (self.storage(), capacity) {
+            (ResidentWorkspaceStorage::Ordinary, None) => {
+                GpuMcWorkspace::new_rust(grid, ligand, weights, chains)
+            }
+            (ResidentWorkspaceStorage::Ordered, None) => {
+                GpuMcWorkspace::new_rust_ordered(grid, ligand, weights, chains)
+            }
+            (ResidentWorkspaceStorage::Ordered, Some(cap)) => {
+                GpuMcWorkspace::new_rust_ordered_with_capacity(grid, ligand, weights, chains, cap)
+            }
+            (ResidentWorkspaceStorage::StagedOpt00, cap) => {
+                GpuMcWorkspace::new_staged_opt00(grid, ligand, weights, chains, cap)
+            }
+            (ResidentWorkspaceStorage::Ordinary, Some(_)) => Err(fd_cuda::CudaError::InvalidInput(
+                "ordinary resident MC workspace does not accept a capacity bucket",
+            )),
+        }
     }
 
     fn new_workspace(
@@ -3010,18 +3068,14 @@ impl ResidentTrial {
         weights: fd_cuda::FdVinaWeightsF32,
         chains: usize,
     ) -> Result<GpuMcWorkspace, fd_cuda::CudaError> {
-        let new = if self.needs_pair_stage() {
-            GpuMcWorkspace::new_rust_ordered
-        } else {
-            GpuMcWorkspace::new_rust
-        };
-        new(grid, ligand, weights, chains)
+        self.new_workspace_with_capacity(grid, ligand, weights, chains, None)
     }
 
     pub(crate) fn mapping(self) -> String {
         match self {
             Self::Standard => "warp-per-chain".into(),
             Self::Ordered => "ordered-pair-warp4-per-chain".into(),
+            Self::StagedOpt00 => "ordered-pair-staged-opt00-warp4-per-chain".into(),
             Self::Opt01 { history, policy } => {
                 let normalization = if policy.normalize_first {
                     "-normalized"
@@ -3033,6 +3087,56 @@ impl ResidentTrial {
             }
         }
     }
+}
+
+pub(crate) struct IdleWorkspace<W = GpuMcWorkspace> {
+    pub(crate) bytes: u64,
+    pub(crate) storage: ResidentWorkspaceStorage,
+    pub(crate) workspace: W,
+}
+
+fn resident_bucket_capacity(actual: [usize; 4]) -> [usize; 4] {
+    let atoms = actual[0].next_multiple_of(32).max(32);
+    let torsions = match actual[1] {
+        0..=8 => 8,
+        9..=16 => 16,
+        17..=24 => 24,
+        n => n.next_multiple_of(16),
+    };
+    let moving = actual[2].next_multiple_of(128).max(128);
+    let pairs = match actual[3] {
+        0..=256 => 256,
+        257..=512 => 512,
+        513..=1024 => 1024,
+        n => n.next_multiple_of(512),
+    };
+    [atoms, torsions, moving, pairs]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_fresh_bucket(
+    trial: ResidentTrial,
+    reuse_enabled: bool,
+    num_chains: usize,
+    actual_cap: [usize; 4],
+    exact_bytes: u64,
+    group_budget_bytes: u64,
+    total_ws_budget_bytes: u64,
+    active_bytes: u64,
+) -> (Option<[usize; 4]>, u64) {
+    if reuse_enabled && trial.supports_capacity_bucket() {
+        let bucket = resident_bucket_capacity(actual_cap);
+        let bucket_bytes = trial.estimate_workspace_device_bytes(
+            num_chains, bucket[0], bucket[1], bucket[2], bucket[3],
+        );
+        if let Some(bb) = bucket_bytes.filter(|&bb| {
+            bb <= group_budget_bytes.min(total_ws_budget_bytes)
+                && active_bytes.saturating_add(bb) <= total_ws_budget_bytes
+        }) {
+            return (Some(bucket), bb);
+        }
+    }
+    (None, exact_bytes)
 }
 
 /// Host-side observations of the resident MC pool only. Byte values use
@@ -3074,7 +3178,7 @@ pub(crate) struct ResidentPool {
     pub(crate) workspace_oom_exact_retries: usize,
     pub(crate) peak_workspace_bytes: u64,
     pub(crate) trial: ResidentTrial,
-    pub(crate) idle: Vec<(u64, GpuMcWorkspace)>,
+    pub(crate) idle: Vec<IdleWorkspace>,
     pub(crate) workspace_profile: WorkspaceProfile,
     pub(crate) hits: usize,
     pub(crate) refills: usize,
@@ -3082,9 +3186,10 @@ pub(crate) struct ResidentPool {
 }
 
 /// Smallest cached allocation that holds `required` bytes within the group
-/// budget and the wave slack, matches the trial's staging and fits the ligand.
+/// budget and the wave slack, matches the trial's storage mode and staging,
+/// and fits the ligand.
 fn select_idle_workspace<W>(
-    idle: &[(u64, W)],
+    idle: &[IdleWorkspace<W>],
     trial: ResidentTrial,
     required: u64,
     group_budget_bytes: u64,
@@ -3094,14 +3199,15 @@ fn select_idle_workspace<W>(
 ) -> Option<usize> {
     idle.iter()
         .enumerate()
-        .filter(|(_, (bytes, ws))| {
-            *bytes >= required
-                && *bytes <= group_budget_bytes
-                && *bytes - required <= slack
-                && has_pair_stage(ws) == trial.needs_pair_stage()
-                && fits_ligand(ws)
+        .filter(|(_, entry)| {
+            entry.bytes >= required
+                && entry.bytes <= group_budget_bytes
+                && entry.bytes - required <= slack
+                && entry.storage == trial.storage()
+                && has_pair_stage(&entry.workspace) == trial.needs_pair_stage()
+                && fits_ligand(&entry.workspace)
         })
-        .min_by_key(|(_, (bytes, _))| *bytes)
+        .min_by_key(|(_, entry)| entry.bytes)
         .map(|(i, _)| i)
 }
 
@@ -3800,25 +3906,31 @@ impl PreparedDock {
             .joints()
             .iter()
             .try_fold(0usize, |acc, j| acc.checked_add(j.moving_atoms.len()))?;
-        let estimate = if self.cfg.resident_mc && self.cfg.opt_ins.resident_pair_stage {
-            fd_cuda::GpuMcWorkspace::estimate_ordered_workspace_device_bytes
-        } else if self.cfg.resident_mc {
-            fd_cuda::GpuMcWorkspace::estimate_workspace_device_bytes
-        } else {
-            local_opt_device_estimator(self.cfg.cuda_mapping)
-        };
         let workspace_poses = strategy_workspace_poses(
             self.cfg.search_strategy,
             self.cfg.exhaustiveness,
             self.resolved_mc_steps,
         );
-        let solve = estimate(
-            workspace_poses,
-            self.ligand.atoms.len(),
-            self.ligand.active_torsion_count,
-            moving,
-            self.system.intra_pairs.len(),
-        )?;
+        let solve = if self.cfg.resident_mc {
+            self.cfg
+                .opt_ins
+                .resident_workspace_trial
+                .estimate_workspace_device_bytes(
+                    workspace_poses,
+                    self.ligand.atoms.len(),
+                    self.ligand.active_torsion_count,
+                    moving,
+                    self.system.intra_pairs.len(),
+                )?
+        } else {
+            local_opt_device_estimator(self.cfg.cuda_mapping)(
+                workspace_poses,
+                self.ligand.atoms.len(),
+                self.ligand.active_torsion_count,
+                moving,
+                self.system.intra_pairs.len(),
+            )?
+        };
         if !self.cfg.opt_ins.device_diversity {
             return Some(solve);
         }
@@ -5202,6 +5314,21 @@ impl PreparedDock {
         if groups.is_empty() {
             return (Vec::new(), 0);
         }
+        if pool.trial.is_staged_opt00() {
+            let (exit_code, msg) = exec_err(
+                "staged OPT00 workspace is supported only in continuous resident screening",
+            );
+            let out = groups
+                .iter()
+                .map(|g| {
+                    g.tasks
+                        .iter()
+                        .map(|_| Err((exit_code, msg.clone()).into()))
+                        .collect()
+                })
+                .collect();
+            return (out, 0);
+        }
         let mut results: Vec<Vec<Option<Result<SearchRun, SearchFailure>>>> = groups
             .iter()
             .map(|g| (0..g.tasks.len()).map(|_| None).collect())
@@ -5491,7 +5618,7 @@ impl PreparedDock {
                         },
                     )?;
                     let entry = pool.idle.swap_remove(idx);
-                    slack -= entry.0 - sc.est_ws_bytes;
+                    slack -= entry.bytes - sc.est_ws_bytes;
                     Some(entry)
                 })
                 .collect();
@@ -5502,9 +5629,10 @@ impl PreparedDock {
                 let c_tasks = sc.tasks.len();
                 let total_chains = c_tasks * sc.num_chains;
                 let slot_t0 = Instant::now();
-                let workspace = if let Some((bytes, ws)) = cached {
-                    sc.est_ws_bytes = bytes;
-                    let result = ws
+                let workspace = if let Some(entry) = cached {
+                    sc.est_ws_bytes = entry.bytes;
+                    let result = entry
+                        .workspace
                         .rebind_ligand(sc.gpu_grid, &sc.desc, sc.weights, total_chains)
                         .inspect(|_| pool.hits += 1);
                     if pool.profile {
@@ -5650,6 +5778,9 @@ impl PreparedDock {
                     ResidentTrial::Ordered => slot
                         .ws
                         .launch_staged_ordered_chunk(slot.sc.gpu_grid, chunk_opts),
+                    ResidentTrial::StagedOpt00 => Err(fd_cuda::CudaError::InvalidInput(
+                        "staged OPT00 workspace is supported only in continuous resident screening",
+                    )),
                     ResidentTrial::Standard => slot.ws.launch_chunk(slot.sc.gpu_grid, chunk_opts),
                     ResidentTrial::Opt01 { history, policy } => {
                         chunk_opts.local_opt_params.lbfgs_history = history;
@@ -5898,7 +6029,11 @@ impl PreparedDock {
                     .take()
                     .unwrap_or_else(|| finalize_slot_tasks(&mut slot));
                 if pool.enabled && !split {
-                    pool.idle.push((slot.sc.est_ws_bytes, slot.ws));
+                    pool.idle.push(IdleWorkspace {
+                        bytes: slot.sc.est_ws_bytes,
+                        storage: pool.trial.storage(),
+                        workspace: slot.ws,
+                    });
                 }
                 let num_chunks = slot.chunks_executed;
                 for (t_idx, finalized) in finalized_tasks.into_iter().enumerate() {
@@ -5963,7 +6098,7 @@ impl PreparedDock {
             }
 
             if pool.profile {
-                let retained = pool.idle.iter().map(|entry| entry.0).sum();
+                let retained = pool.idle.iter().map(|entry| entry.bytes).sum();
                 pool.workspace_profile.peak_idle_bytes =
                     pool.workspace_profile.peak_idle_bytes.max(retained);
             }
@@ -6000,6 +6135,7 @@ pub(crate) enum ContinuousAdmit {
 
 struct ContinuousSlot {
     ws: GpuMcWorkspace,
+    storage: ResidentWorkspaceStorage,
     options: McChunkOptions,
     chunk_schedule: ResidentChunkSchedule,
     budget: Option<u32>,
@@ -6119,7 +6255,7 @@ impl ContinuousResident {
         total_ws_budget_bytes: u64,
     ) {
         let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
-        let mut idle_bytes: u64 = pool.idle.iter().map(|(b, _)| *b).sum();
+        let mut idle_bytes: u64 = pool.idle.iter().map(|entry| entry.bytes).sum();
         let active = self.active_ws_bytes();
         // Free already-retired workspaces before evicting reusable idle ones,
         // and only when total memory exceeds budget or retired exceeds 1/4 budget.
@@ -6136,10 +6272,15 @@ impl ContinuousResident {
         while !pool.idle.is_empty()
             && active.saturating_add(idle_bytes).saturating_add(need_bytes) > total_ws_budget_bytes
         {
-            if let Some((pos, _)) = pool.idle.iter().enumerate().max_by_key(|(_, (b, _))| *b) {
-                let (dropped, ws) = pool.idle.swap_remove(pos);
-                self.pending_drop.push((dropped, ws));
-                idle_bytes = idle_bytes.saturating_sub(dropped);
+            if let Some((pos, _)) = pool
+                .idle
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.bytes)
+            {
+                let evicted = pool.idle.swap_remove(pos);
+                self.pending_drop.push((evicted.bytes, evicted.workspace));
+                idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                 if pool.profile {
                     pool.workspace_profile.idle_discards += 1;
                 }
@@ -6165,6 +6306,7 @@ impl ContinuousResident {
         &mut self,
         pool: &mut ResidentPool,
         bytes: u64,
+        storage: ResidentWorkspaceStorage,
         ws: GpuMcWorkspace,
         total_ws_budget_bytes: u64,
     ) {
@@ -6181,16 +6323,21 @@ impl ContinuousResident {
             return;
         }
         let active = self.active_ws_bytes();
-        let mut idle_bytes: u64 = pool.idle.iter().map(|(b, _)| *b).sum();
+        let mut idle_bytes: u64 = pool.idle.iter().map(|entry| entry.bytes).sum();
         while !pool.idle.is_empty()
             && active.saturating_add(idle_bytes).saturating_add(bytes) > total_ws_budget_bytes
         {
-            if let Some((pos, _)) = pool.idle.iter().enumerate().max_by_key(|(_, (b, _))| *b) {
-                let (dropped, evicted) = pool.idle.swap_remove(pos);
+            if let Some((pos, _)) = pool
+                .idle
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| entry.bytes)
+            {
+                let evicted = pool.idle.swap_remove(pos);
                 // Defer `cuMemFree_v2` / `cuMemFreeHost` off the active stream path
                 // so evicting a workspace never stalls running GPU streams.
-                self.pending_drop.push((dropped, evicted));
-                idle_bytes = idle_bytes.saturating_sub(dropped);
+                self.pending_drop.push((evicted.bytes, evicted.workspace));
+                idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                 if pool.profile {
                     pool.workspace_profile.idle_discards += 1;
                 }
@@ -6201,13 +6348,17 @@ impl ContinuousResident {
         // Under slot-count pressure (budget still roomy), keep the largest,
         // most universally reusable bucket workspaces and retire the smallest.
         if !pool.idle.is_empty() && self.slots.len() + pool.idle.len() >= self.max_slots {
-            if let Some((pos, &(smallest, _))) =
-                pool.idle.iter().enumerate().min_by_key(|(_, (b, _))| *b)
+            if let Some((pos, smallest)) = pool
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.bytes)
+                .map(|(pos, entry)| (pos, entry.bytes))
             {
                 if bytes >= smallest {
-                    let (dropped, evicted) = pool.idle.swap_remove(pos);
-                    self.pending_drop.push((dropped, evicted));
-                    idle_bytes = idle_bytes.saturating_sub(dropped);
+                    let evicted = pool.idle.swap_remove(pos);
+                    self.pending_drop.push((evicted.bytes, evicted.workspace));
+                    idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                     if pool.profile {
                         pool.workspace_profile.idle_discards += 1;
                     }
@@ -6217,9 +6368,13 @@ impl ContinuousResident {
         if self.slots.len() + pool.idle.len() < self.max_slots
             && active.saturating_add(idle_bytes).saturating_add(bytes) <= total_ws_budget_bytes
         {
-            pool.idle.push((bytes, ws));
+            pool.idle.push(IdleWorkspace {
+                bytes,
+                storage,
+                workspace: ws,
+            });
             if pool.profile {
-                let retained = pool.idle.iter().map(|entry| entry.0).sum();
+                let retained = pool.idle.iter().map(|entry| entry.bytes).sum();
                 pool.workspace_profile.peak_idle_bytes =
                     pool.workspace_profile.peak_idle_bytes.max(retained);
             }
@@ -6264,7 +6419,7 @@ impl ContinuousResident {
             }
         };
         let launched = match trial {
-            ResidentTrial::Ordered => {
+            ResidentTrial::Ordered | ResidentTrial::StagedOpt00 => {
                 let include_current = slot.chunk_schedule.needs_current(
                     round,
                     slot.audit_resident_work,
@@ -6307,6 +6462,16 @@ impl ContinuousResident {
     ) -> ContinuousAdmit {
         let slot_t0 = Instant::now();
         self.drain_start = None;
+        if prepared.cfg.opt_ins.resident_workspace_trial.storage() != pool.trial.storage() {
+            return ContinuousAdmit::Failed(
+                exec_err("resident workspace storage differs from admission estimate").into(),
+            );
+        }
+        if pool.trial.is_staged_opt00() && prepared.cfg.scoring != ScoringKind::Vina {
+            return ContinuousAdmit::Failed(
+                exec_err("staged OPT00 workspace requires Vina scoring").into(),
+            );
+        }
         let info = match gpu_grid.device_info() {
             Some(info) if info.ordinal == prepared.cfg.device_ordinal => info,
             Some(_) => {
@@ -6368,23 +6533,6 @@ impl ContinuousResident {
             }
         };
 
-        let bucket_cap = |actual: [usize; 4]| -> [usize; 4] {
-            let atoms = actual[0].next_multiple_of(32).max(32);
-            let torsions = match actual[1] {
-                0..=8 => 8,
-                9..=16 => 16,
-                17..=24 => 24,
-                n => n.next_multiple_of(16),
-            };
-            let moving = actual[2].next_multiple_of(128).max(128);
-            let pairs = match actual[3] {
-                0..=256 => 256,
-                257..=512 => 512,
-                513..=1024 => 1024,
-                n => n.next_multiple_of(512),
-            };
-            [atoms, torsions, moving, pairs]
-        };
         let actual_cap = [
             desc.atoms.len(),
             desc.joints.len(),
@@ -6408,9 +6556,10 @@ impl ContinuousResident {
         )
         .map(|idx| pool.idle.swap_remove(idx));
 
-        let workspace = if let Some((bytes, ws)) = cached {
-            est_ws_bytes = bytes;
-            let result = ws
+        let workspace = if let Some(entry) = cached {
+            est_ws_bytes = entry.bytes;
+            let result = entry
+                .workspace
                 .rebind_ligand_and_grid(gpu_grid, &desc, weights, num_chains)
                 .inspect(|_| pool.hits += 1);
             if pool.profile {
@@ -6421,39 +6570,23 @@ impl ContinuousResident {
             result
         } else {
             let exact_bytes = est_ws_bytes;
-            let alloc_cap = if pool.enabled && matches!(pool.trial, ResidentTrial::Ordered) {
-                let b = bucket_cap(actual_cap);
-                let bucket_bytes = pool
-                    .trial
-                    .estimate_workspace_device_bytes(num_chains, b[0], b[1], b[2], b[3]);
-                let fits_budget = bucket_bytes.is_some_and(|bb| {
-                    bb <= group_budget_bytes.min(total_ws_budget_bytes)
-                        && active_bytes.saturating_add(bb) <= total_ws_budget_bytes
-                });
-                if fits_budget {
-                    est_ws_bytes = bucket_bytes.expect("checked");
-                    Some(b)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let (alloc_cap, requested_bytes) = plan_fresh_bucket(
+                pool.trial,
+                pool.enabled,
+                num_chains,
+                actual_cap,
+                exact_bytes,
+                group_budget_bytes,
+                total_ws_budget_bytes,
+                active_bytes,
+            );
+            est_ws_bytes = requested_bytes;
             self.trim_idle_for(pool, est_ws_bytes, total_ws_budget_bytes);
             let trial = pool.trial;
             let fresh = self
-                .allocate_fresh(
-                    pool,
-                    alloc_cap,
-                    exact_bytes,
-                    est_ws_bytes,
-                    |cap| match cap {
-                        Some(cap) => GpuMcWorkspace::new_rust_ordered_with_capacity(
-                            gpu_grid, &desc, weights, num_chains, cap,
-                        ),
-                        None => trial.new_workspace(gpu_grid, &desc, weights, num_chains),
-                    },
-                )
+                .allocate_fresh(pool, alloc_cap, exact_bytes, est_ws_bytes, |cap| {
+                    trial.new_workspace_with_capacity(gpu_grid, &desc, weights, num_chains, cap)
+                })
                 .map(|(ws, bytes)| {
                     est_ws_bytes = bytes;
                     ws
@@ -6517,6 +6650,7 @@ impl ContinuousResident {
 
         let mut slot = ContinuousSlot {
             ws,
+            storage: pool.trial.storage(),
             options,
             chunk_schedule,
             budget,
@@ -6747,7 +6881,13 @@ impl ContinuousResident {
             pool.record("resident_finalize", finalize_start);
             err
         } else {
-            self.return_idle(pool, slot.est_ws_bytes, slot.ws, total_ws_budget_bytes);
+            self.return_idle(
+                pool,
+                slot.est_ws_bytes,
+                slot.storage,
+                slot.ws,
+                total_ws_budget_bytes,
+            );
             let finalize_start = pool.mark();
             let final_result = slot
                 .last_result
@@ -10269,7 +10409,7 @@ fn parse_search_opt_ins(
         device_diversity: false,
         resident_csa: false,
         resident_lga: false,
-        resident_pair_stage: false,
+        resident_workspace_trial: ResidentTrial::Standard,
         ragged_ordered: false,
         restraints,
         require_restraints: false,

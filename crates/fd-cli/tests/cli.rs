@@ -672,6 +672,7 @@ fn public_help_scopes_commands_and_execution_options() {
             "--ragged-mc",
             "--opt01-trial",
             "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
             "--device-diversity",
             "--device-schedule",
             "--ensemble-workers",

@@ -315,7 +315,7 @@ fn request_header(
         crate::dock::ResidentTrial::Ordered if cfg.ragged_mc => {
             key = key.str("pair_gradient_policy", crate::dock::RAGGED_ORDERED_MAPPING)
         }
-        crate::dock::ResidentTrial::Ordered => {
+        crate::dock::ResidentTrial::Ordered | crate::dock::ResidentTrial::StagedOpt00 => {
             key = key.str("pair_gradient_policy", &cfg.trial.mapping())
         }
         crate::dock::ResidentTrial::Opt01 { .. } => {

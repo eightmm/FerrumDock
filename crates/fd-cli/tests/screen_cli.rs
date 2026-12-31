@@ -1425,6 +1425,7 @@ fn resident_and_ragged_mc_validate_before_io() {
             "--reuse-workspaces",
             "--dynamic-slots",
             "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
         ] {
             let args = [&[flag][..], flags].concat();
             reject(&args, flag);
@@ -1476,6 +1477,72 @@ fn resident_and_ragged_mc_validate_before_io() {
         ],
         "--reuse-workspaces",
     );
+    for (flags, expected) in [
+        (
+            &[
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+                "--ragged-mc",
+                "--staged-opt00-workspace",
+            ][..],
+            "--staged-opt00-workspace",
+        ),
+        (
+            &[
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+                "--scoring",
+                "vinardo",
+                "--staged-opt00-workspace",
+            ],
+            "--staged-opt00-workspace",
+        ),
+        (
+            &[
+                "--backend",
+                "cuda",
+                "--preset",
+                "resident-wide@1",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+                "--staged-opt00-workspace",
+            ],
+            "--staged-opt00-workspace",
+        ),
+    ] {
+        reject(flags, expected);
+    }
+    for bad_warps in ["1", "2", "8", "legacy", ""] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+            .env("FD_CUDA_MC_WARPS_PER_BLOCK", bad_warps)
+            .args([
+                "screen",
+                "--manifest",
+                missing.to_str().unwrap(),
+                "--out-dir",
+                out.to_str().unwrap(),
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--optimizer",
+                "opt00",
+                "--ordered-pair-gradients",
+                "--staged-opt00-workspace",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "warps={bad_warps}");
+        assert!(!out.exists(), "warps={bad_warps}");
+    }
 }
 
 #[test]
@@ -1816,6 +1883,62 @@ fn live_gpu_screen_ordered_gradients_solo_and_packed_replay() {
                 assert_task_files_eq(&out, &dir.0.join("1"), id, &["poses.pdbqt"]);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU"]
+fn live_gpu_screen_staged_opt00_workspace_matches_ordered_parity() {
+    let dir = Scratch::new("screen-staged-opt00-parity");
+    let tasks = [
+        task("a", "1hsg", r#", "seed": 42"#),
+        task("b", "3ptb", r#", "seed": 43"#),
+        task("c", "1hsg", r#", "seed": 44"#),
+    ];
+    let input = write_manifest(&dir.0, &tasks);
+    let ordered = dir.0.join("ordered");
+    let staged = dir.0.join("staged");
+    let common = [
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+        "--max-inflight",
+        "4",
+        "--reuse-workspaces",
+        "--grid-cache-entries",
+        "4",
+    ];
+    screen_ok(
+        &input,
+        &ordered,
+        &[&common, &budget("9", "5", "64", "5", "0.5")],
+    );
+    screen_ok(
+        &input,
+        &staged,
+        &[
+            &common,
+            &["--staged-opt00-workspace"],
+            &budget("9", "5", "64", "5", "0.5"),
+        ],
+    );
+    let ordered_batch = batch_manifest(&ordered);
+    assert!(!ordered_batch.contains("staged_opt00_workspace"));
+    let staged_batch = batch_manifest(&staged);
+    assert!(staged_batch.contains(r#""ordered_pair_gradients": true"#));
+    assert!(staged_batch.contains(r#""staged_opt00_workspace": true"#));
+    assert!(staged_batch.contains(r#""cuda_mapping": "ordered-pair-staged-opt00-warp4-per-chain""#));
+    let base_rows = summary_rows(&ordered);
+    let staged_rows = summary_rows(&staged);
+    assert_eq!((base_rows.len(), staged_rows.len()), (3, 3));
+    for (a, b) in base_rows.iter().zip(&staged_rows) {
+        let id = &a["task_id"];
+        assert_eq!(id, &b["task_id"]);
+        assert!(task_manifest(&staged, id).contains("ordered-pair-staged-opt00-warp4-per-chain"));
+        assert_resident_screen_task_parity(&ordered, &staged, a, b, "staged opt00");
     }
 }
 

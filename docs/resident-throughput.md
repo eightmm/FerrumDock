@@ -174,8 +174,20 @@ the bucket. `estimate_staged_opt00_bytes` reflects the requested payload:
 1024 chains at capacity 64 save 2,097,120 bytes per workspace vs ordinary
 staging. This is arithmetic, not observed free VRAM or a speed measurement.
 CPU boundary and overflow tests passed. The CR07 full-chain comparison
-includes compact initialization and rebind. Live parity is required before
-routing screen through it; the general constructor stays unchanged.
+includes compact initialization and rebind. The general constructor stays unchanged.
+
+The experimental `screen --staged-opt00-workspace` route is for live
+qualification only. It requires explicit `--backend cuda --resident-mc
+--ordered-pair-gradients --optimizer opt00`, Vina MC, non-ragged continuous
+execution and `FD_CUDA_MC_WARPS_PER_BLOCK` unset or `4`. It uses the same
+storage policy for admission, prefill, bucket sizing and exact OOM retry.
+Idle slots cannot cross storage policies. The batch records
+`staged_opt00_workspace: true` and mapping
+`ordered-pair-staged-opt00-warp4-per-chain`; a different resume identity
+prevents mixing the two modes. The flag is absent by default. Run
+`live_gpu_screen_staged_opt00_workspace_matches_ordered_parity` on an
+assigned GPU before any performance comparison. Neither device parity nor
+throughput is established by the host-side tests.
 
 The archived 100k packed roster (`27b0fb93…` library manifest) has
 70,998 ligands with 1–32 atoms, 29,002 with 33–64 and none above 64

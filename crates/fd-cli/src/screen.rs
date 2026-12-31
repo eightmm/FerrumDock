@@ -418,10 +418,12 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut device_diversity = false;
     let mut resident_mc = false;
+    let mut explicit_resident_mc = false;
     let mut ragged_mc = false;
     let mut reuse_workspaces = false;
     let mut dynamic_slots = false;
     let mut ordered_pairs = false;
+    let mut staged_opt00_workspace = false;
     let mut db_requested = false;
     let mut overwrite = false;
     let mut resume = false;
@@ -439,6 +441,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             || (key == "--reuse-workspaces" && reuse_workspaces)
             || (key == "--dynamic-slots" && dynamic_slots)
             || (key == "--ordered-pair-gradients" && ordered_pairs)
+            || (key == "--staged-opt00-workspace" && staged_opt00_workspace)
             || (key == "--result-db" && db_requested)
             || values.contains_key(key)
             || (key == "--overwrite" && overwrite)
@@ -456,10 +459,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             device_diversity = true;
         } else if key == "--resident-mc" {
             resident_mc = true;
+            explicit_resident_mc = true;
         } else if key == "--result-db" {
             db_requested = true;
         } else if key == "--ordered-pair-gradients" {
             ordered_pairs = true;
+        } else if key == "--staged-opt00-workspace" {
+            staged_opt00_workspace = true;
         } else if key == "--dynamic-slots" {
             dynamic_slots = true;
         } else if key == "--reuse-workspaces" {
@@ -663,7 +669,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         return Err(usage_err("--ordered-pair-gradients requires CUDA --resident-mc --optimizer opt00, with auto or four warps"));
     }
     use crate::dock::ResidentTrial;
-    let trial = if let Some(value) = values.get("--opt01-trial") {
+    let mut trial = if let Some(value) = values.get("--opt01-trial") {
         if backend != BackendKind::Cuda
             || !resident_mc
             || ragged_mc
@@ -779,6 +785,24 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         fd_cli::capability::Operation::Screen,
         backend,
     )?;
+    if staged_opt00_workspace {
+        if backend != BackendKind::Cuda
+            || !explicit_resident_mc
+            || ragged_mc
+            || !ordered_pairs
+            || search_strategy != SearchStrategyKind::Mc
+            || optimizer != OptimizerVariant::Opt00Bfgs
+            || !values.contains_key("--optimizer")
+            || scoring != ScoringKind::Vina
+            || values.contains_key("--opt01-trial")
+            || std::env::var_os("FD_CUDA_MC_WARPS_PER_BLOCK").is_some_and(|v| v != "4")
+        {
+            return Err(usage_err(
+                "--staged-opt00-workspace requires continuous Vina CUDA --resident-mc --optimizer opt00 --ordered-pair-gradients without --ragged-mc, with auto or four warps",
+            ));
+        }
+        trial = ResidentTrial::StagedOpt00;
+    }
     if resident_wide {
         fd_cli::scientific_policy::PolicyPreset::ResidentWideV1
             .check_compatible(
@@ -1383,8 +1407,11 @@ fn task_parser<'a>(
             overwrite: cfg.overwrite,
             opt_ins: SearchOptIns {
                 pose_selection: cfg.pose_selection,
-                resident_pair_stage: !cfg.ragged_mc
-                    && matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
+                resident_workspace_trial: if cfg.ragged_mc {
+                    crate::dock::ResidentTrial::Standard
+                } else {
+                    cfg.trial
+                },
                 ragged_ordered: cfg.ragged_mc
                     && matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
                 device_diversity: cfg.device_diversity,
@@ -1786,7 +1813,7 @@ impl WaveHistory {
             scheduler,
             ready,
             grid_bytes,
-            idle_bytes: pool.idle.iter().map(|(bytes, _)| u128::from(*bytes)).sum(),
+            idle_bytes: pool.idle.iter().map(|entry| u128::from(entry.bytes)).sum(),
             elapsed: start.elapsed(),
             credits: pipeline.resources(),
             ready_wait: pipeline.ready_wait(),
@@ -5135,11 +5162,10 @@ fn write_batch_json(
                 .unwrap_or(crate::dock::DEFAULT_RESIDENT_STREAMS),
         );
     }
-    out.json_field(
-        4,
-        "ordered_pair_gradients",
-        matches!(cfg.trial, crate::dock::ResidentTrial::Ordered),
-    );
+    out.json_field(4, "ordered_pair_gradients", cfg.trial.is_ordered());
+    if cfg.trial.is_staged_opt00() {
+        out.json_field(4, "staged_opt00_workspace", true);
+    }
     if let crate::dock::ResidentTrial::Opt01 { history, policy } = cfg.trial {
         out.json_field(4, "opt01_history", history);
         out.json_field(4, "opt01_normalized_first_trial", policy.normalize_first);

@@ -3083,7 +3083,8 @@ fn only_ordered_screen_tasks_request_pair_staging() {
     ] {
         let (_, tasks) = prepared_wide_tasks(extra, "");
         assert_eq!(
-            tasks[0].dock.opt_ins.resident_pair_stage, staged,
+            tasks[0].dock.opt_ins.resident_workspace_trial.is_ordered(),
+            staged,
             "{extra:?}"
         );
     }
@@ -3173,6 +3174,223 @@ fn resident_wide_replay_identity() {
 }
 
 #[test]
+fn staged_opt00_workspace_has_distinct_replay_identity_and_header_only_when_enabled() {
+    let mut keys = std::collections::HashSet::new();
+    let base_ordered = [
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+    ];
+    let staged_args = [
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+        "--staged-opt00-workspace",
+    ];
+    for (extra, expect_staged) in [
+        (&["--resident-mc", "--optimizer", "opt00"][..], false),
+        (&base_ordered[..], false),
+        (&staged_args[..], true),
+    ] {
+        let (cfg, mut tasks) = prepared_wide_tasks(extra, "");
+        assert_eq!(
+            tasks[0]
+                .dock
+                .opt_ins
+                .resident_workspace_trial
+                .is_staged_opt00(),
+            expect_staged
+        );
+        assert_eq!(
+            tasks[0].dock.opt_ins.resident_workspace_trial.is_ordered(),
+            extra.contains(&"--ordered-pair-gradients")
+        );
+        assert!(keys.insert(screen_journal::plan(&cfg, &mut tasks).unwrap().digest));
+        let outcome = Outcome {
+            records: vec![TaskRecord::failed(
+                "task-0",
+                "search",
+                "failed",
+                Cache::Miss,
+            )],
+            assigned_devices: vec![Some(0)],
+            stats: Stats::default(),
+            credits_released: true,
+            drained: true,
+        };
+        let telemetry = summarize_telemetry(&outcome, 1.0);
+        let report = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0);
+        parse_json(&report).unwrap();
+        if expect_staged {
+            assert!(report.contains(r#""ordered_pair_gradients": true"#));
+            assert!(report.contains(r#""staged_opt00_workspace": true"#));
+            assert!(
+                report.contains(r#""cuda_mapping": "ordered-pair-staged-opt00-warp4-per-chain""#)
+            );
+        } else {
+            assert!(!report.contains("staged_opt00_workspace"));
+        }
+    }
+}
+
+#[test]
+fn staged_opt00_workspace_validates_explicit_continuous_vina_opt00() {
+    let parse = |extra: &[&str]| {
+        let mut args = vec!["--manifest", "m", "--out-dir", "out"];
+        args.extend_from_slice(extra);
+        parse_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    };
+    let valid = [
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+        "--staged-opt00-workspace",
+    ];
+    let parsed = parse(&valid).unwrap();
+    assert!(parsed.trial.is_staged_opt00());
+    assert!(parsed.resident_mc && !parsed.ragged_mc);
+    assert_eq!(parsed.scoring, ScoringKind::Vina);
+
+    // Explicit Vina and compatible pool/stream controls remain accepted.
+    assert!(parse(&[&valid[..], &["--scoring", "vina", "--reuse-workspaces"]].concat()).is_ok());
+    assert!(parse(&[&valid[..], &["--preset", "resident-wide@1"]].concat()).is_ok());
+
+    // Duplicate flag rejected.
+    let dup = parse(&[&valid[..], &["--staged-opt00-workspace"]].concat())
+        .err()
+        .unwrap();
+    assert!(dup.1.contains("duplicate option"), "{}", dup.1);
+
+    // Missing explicit --resident-mc (even when implied by preset or halton),
+    // missing --ordered-pair-gradients, missing explicit --optimizer opt00,
+    // non-Vina, ragged, non-MC, CPU, and opt01 routes are rejected.
+    for invalid in [
+        &[
+            "--backend",
+            "cpu",
+            "--optimizer",
+            "opt00",
+            "--staged-opt00-workspace",
+        ][..],
+        &[
+            "--backend",
+            "cuda",
+            "--preset",
+            "resident-wide@1",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--preset",
+            "resident-dof-v2",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--init-sampler",
+            "halton",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt01",
+            "--ordered-pair-gradients",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--ragged-mc",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--scoring",
+            "vinardo",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--search-strategy",
+            "lga",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--ordered-pair-gradients",
+            "--cuda-mapping",
+            "thread",
+            "--staged-opt00-workspace",
+        ],
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt01",
+            "--opt01-trial",
+            "3",
+            "--staged-opt00-workspace",
+        ],
+    ] {
+        let err = parse(invalid).err().unwrap();
+        assert_eq!(err.0, 2, "{invalid:?}: {}", err.1);
+    }
+}
+
+#[test]
 fn ordered_ragged_is_a_distinct_replay_policy_without_pair_staging() {
     let mut keys = std::collections::HashSet::new();
     for ragged in [false, true] {
@@ -3187,7 +3405,7 @@ fn ordered_ragged_is_a_distinct_replay_policy_without_pair_staging() {
             let (cfg, mut tasks) = prepared_wide_tasks(&args, "");
             assert_eq!(tasks[0].dock.opt_ins.ragged_ordered, ordered && ragged);
             assert_eq!(
-                tasks[0].dock.opt_ins.resident_pair_stage,
+                tasks[0].dock.opt_ins.resident_workspace_trial.is_ordered(),
                 ordered && !ragged
             );
             assert!(keys.insert(screen_journal::plan(&cfg, &mut tasks).unwrap().digest));
