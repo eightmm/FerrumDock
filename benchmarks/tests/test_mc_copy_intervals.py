@@ -66,6 +66,29 @@ class CopyIntervalTests(unittest.TestCase):
                 for r in chunk(100, RIGID, **where)]
         self.assertEqual(reduce_copy_intervals(rows, 4)['chunk_count'], 4)
 
+    def test_gap_coverage_counts_other_streams_only_once(self):
+        # Two gaps [110,115) overlap two kernels [112,122) for 3 ns.
+        # Another context/device must not fill the remaining 2 ns.
+        rows = [*chunk(100, RIGID), *chunk(100, RIGID, stream=2),
+                *chunk(112, FLEX, stream=3), *chunk(112, FLEX, stream=4),
+                *chunk(105, FLEX, context=2), *chunk(105, FLEX, device=1)]
+        report = reduce_copy_intervals(reversed(rows), 6)
+        primary, second, third = report['mc_timeline_by_context']
+        self.assertEqual(primary, dict(device=0, context=1, kernel_span_ns=22,
+                                     kernel_union_ns=20, kernel_sum_ns=40,
+                                     gap_sum_ns=20, gap_during_kernel_ns=6))
+        self.assertEqual([(r['device'], r['context'], r['gap_during_kernel_ns'])
+                          for r in (second, third)], [(0, 2, 0), (1, 1, 0)])
+
+    def test_gap_coverage_handles_touching_intervals(self):
+        rows = [*chunk(100, FLEX), *chunk(110, FLEX, stream=2),
+                *chunk(125, FLEX, stream=3)]
+        timeline, = reduce_copy_intervals(rows, 3)['mc_timeline_by_context']
+        self.assertEqual(timeline['kernel_span_ns'], 35)
+        self.assertEqual(timeline['kernel_union_ns'], 30)
+        self.assertEqual(timeline['gap_during_kernel_ns'], 5)
+        self.assertEqual(timeline['gap_sum_ns'], 15)
+
     def test_best_only_needs_opt_in(self):
         for sizes in ([STATE, VEC, VEC], [STATE, VEC, VEC, ANGLES]):
             with self.assertRaises(ValueError):

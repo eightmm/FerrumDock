@@ -76,6 +76,38 @@ def check_snapshot(sizes, allowed):
     return chains, torsions, count in (5, 7)
 
 
+def mc_timelines(chunks):
+    """Intersect each pre-copy gap with the union of MC kernels in its context.
+
+    Gaps are summed per chunk, not unioned. Concurrent kernels cover a gap
+    only once. Activity timestamps do not establish occupancy or causality.
+    """
+    events = collections.defaultdict(list)
+    for chunk in chunks:
+        start, end = chunk['kernel_start'], chunk['kernel_end']
+        gap_end = end + chunk['initial_gap_ns']
+        events[chunk['device'], chunk['context']].extend(
+            [(start, 1, 0), (end, -1, 1), (gap_end, 0, -1)])
+    for (device, context), timeline in sorted(events.items()):
+        timeline.sort()
+        first = previous = last = timeline[0][0]
+        kernels = gaps = union = kernel_sum = gap_sum = covered = 0
+        for timestamp, dk, dg in timeline:
+            elapsed = timestamp - previous
+            gap_sum += elapsed * gaps
+            if kernels:
+                last = timestamp
+                union += elapsed
+                kernel_sum += elapsed * kernels
+                covered += elapsed * gaps
+            kernels += dk
+            gaps += dg
+            previous = timestamp
+        yield dict(device=device, context=context, kernel_span_ns=last - first,
+                   kernel_union_ns=union, kernel_sum_ns=kernel_sum,
+                   gap_sum_ns=gap_sum, gap_during_kernel_ns=covered)
+
+
 def reduce_copy_intervals(rows, expected_chunks, copy_counts=FULL_SNAPSHOT_COUNTS, *,
                           expected_shapes=None):
     """Optional independent inventory: one (chains, torsions, include_current)
@@ -135,6 +167,7 @@ def reduce_copy_intervals(rows, expected_chunks, copy_counts=FULL_SNAPSHOT_COUNT
     return dict(
         inventory_checked=expected_shapes is not None,
         chunk_count=len(chunks),
+        mc_timeline_by_context=list(mc_timelines(chunks)),
         totals={k: sum(c[k] for c in chunks) for k in METRICS},
         chunks_by_copy_count=dict(sorted(collections.Counter(str(c['copies']) for c in chunks).items())),
         unrelated_copies_by_kind=dict(sorted(unrelated.items())),

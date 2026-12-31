@@ -168,6 +168,18 @@ in recorded copies and 2.270 ms between them. The intervals overlap across
 streams; they do not measure wall time or identify the waiting resource.
 This historical profile is not the four-receptor inflight experiment.
 
+`trace40-live1` profiled the four-receptor cap-32/40 comparison (64 AB,
+1k ABBA, unchanged experimental binary, full/full/best-only). All 4,128
+records matched the reference; each 1k trace accounted for 3,000 launches.
+At cap 32 the sum of kernel-end to first-copy gaps was 22.83 and 26.81 s;
+at 40 it was 45.34 and 50.15 s. Recorded transfers summed to just 26.24–
+27.25 **ms** per 1k run. `mc_timeline_by_context` measures the intersection
+of each gap with the union of MC kernel intervals on the same device and
+context, counting coincident kernels only once per gap. In these four
+traces ≥99.998% of summed gaps coincided with another MC kernel interval.
+The union covered 98.39–98.66% of the first-start to last-end span. This
+is not occupancy, proof of blocking, or a whole-screen idle-time estimate.
+
 `census-live1`, an isolated `ff2fd164` staged ordered OPT00 diagnostic,
 matched the reference effort, stored poses and artifact signatures for 64
 and 1,000 tasks (64 is a prefix). The 1k run charged 2,044,349,731 calls:
@@ -178,6 +190,20 @@ not an MC rejection rate or evidence that all failures were energy rejects.
 First-iteration trials accounted for only 3.65% of all calls. These counters
 require a matching diagnostic host and PTX with extended scratch storage;
 never pair the instrumented kernel with a stock host. No timing inference.
+
+`finite-live1` separately counted the `total > upper` branch with both
+values finite. All previous counters matched by task, as did stored output
+and effort. In this 1k sample **all 1,362,089,506** trial `None` results
+came from that branch (also all 87,350,896 on the 64-task prefix). They
+accounted for 66.31% of all evaluations below eight active torsions and
+67.51% at eight or more. The branch follows the complete pair loop. This
+does not show that any of that work can be skipped safely, or that other
+inputs cannot fail earlier or later in the evaluator.
+
+`late1-live1` delayed only the maximum box violation reduction until after
+this branch. Four-fixture isolated state and effort checks passed. Across
+ten pairs, summed kernel time was 1,059.76 → 1,076.23 ms (+1.38% paired
+[−0.49%, +1.63%], only 2/10 faster), wall +1.35%. Reject the change.
 
 `rsc16-live1` tested the radial1_both staged kernel against the clean
 `ff2fd164` staged control with reuse off, depth 16. The 64 ABBA pilot
