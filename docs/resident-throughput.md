@@ -2,6 +2,34 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Historical 100k effort reconciliation (2027-01-01)
+
+Replayed both `ce142677` four-receptor databases (`scale1-100000`, inline
+and overlap), including journal, reader, input roster and prepared library.
+The retired fixture paths were mapped only after checking all eight original
+receptor/box digests. The sorted task-ID map of per-task SHA-256 digests of
+JSON `[effort, poses, artifacts]` matched across both arms:
+`0394d085ff0ee540d77e182eb58f6a9a761e79977ef23e61120c070a0468255f`.
+This covers 300,000 stored poses, not all nine modes or trajectories. These
+are the same 100,000 tasks twice, not a fresh timing or quality measurement.
+
+`scale_effort.decompose_effort` (15 proposals, four initialization attempts
+maximum, 128 evaluations per solve) reconciled 204,467,451,175 evaluations.
+Of 102,400,000 requested chains, 1,156,404 never initialized, accounting for
+17,346,060 unattempted proposals. The 99,643,063 failed local solves split
+into 37,539,278 initialization and 62,103,785 proposal failures. Manifests
+classify all 1,557,793,751 remaining solves as truncated, not converged.
+Do not equate task completion with convergence or full proposal execution.
+
+| Active torsions | Tasks | Missing chains (%) | Missing per task, p95 of 1,024 |
+| --- | ---: | ---: | ---: |
+| 0–7 | 73,614 | 1.1313 | 22 |
+| ≥8 | 26,386 | 1.1238 | 22 |
+
+The similar rates here do not explain the separate flexible-ligand
+redocking deficit. Receptors were assigned by index, not matched per
+ligand. No crystal-pose recovery was evaluated on this workload.
+
 ## Verification depth at fixed workspace reuse (2026-12-31)
 
 `speed-width2`, clean `83914918`, bundled `d0a2dd3a…`, RTX PRO 6000
