@@ -179,6 +179,20 @@ First-iteration trials accounted for only 3.65% of all calls. These counters
 require a matching diagnostic host and PTX with extended scratch storage;
 never pair the instrumented kernel with a stock host. No timing inference.
 
+`rsc16-live1` tested the radial1_both staged kernel against the clean
+`ff2fd164` staged control with reuse off, depth 16. The 64 ABBA pilot
+was −13.92%; 1k (ten pairs) 32.35 → 32.53/s (30.93 → 30.75 ms/task),
+paired +6.37% [−5.61%, +14.19%], 7/10 wins, range −29.50% to +14.99%.
+All 20,256 stored task signatures matched. There was no dedicated warmup.
+The isolated four-fixture kernel win did not establish a screening gain.
+
+`torsion-jan-audit1`: compile-only staged probes failed the cross-target
+resource gate. Outlining the serial fallback reduced evaluator spill loads
+56 → 52 B on sm_120 but increased entry spill loads/stores on sm_75/89.
+Delaying `1 − cos` raised evaluator spill loads to 60 B on sm_120; the
+combination raised entry stack 624 → 632 B. These are ptxas reports, not
+measured traffic. No live timing, adoption or bundled PTX change.
+
 `phase-live1` compared clean `ff2fd164` with an isolated two-phase FIFO
 relaunch before CPU candidate extraction (32 streams and inflight, depth
 8, reuse on). The 64 ABBA pilot and 1k ten-pair run matched all 20,256
@@ -276,8 +290,23 @@ prefix-selection/full-sort time ratios ranged 0.21–0.27 at 64 rows read,
 0.61–0.82 at 256, 0.85–1.30 at 512 and 1.15–1.84 at 1,024. Consuming all
 rows cost 3.54–6.47× with duplicate keys and 10.71–14.87× when presorted.
 The experiment excludes geometry, validation, energy windows and RMSD.
-Keep the production stable sort until real consumption and ordering are
-measured and the whole extraction path improves.
+`prefix-live2` subsequently counted rows consumed after sorting on the
+ordered depth-8 control, comparing effort and three stored modes to the
+reference. The 1k run had 3,000 unsorted cap-64 inputs: 1,149,797 of
+3,867,357 sorted rows consumed (29.73%), median 342.5 of 1,292.5 rows
+(separate medians). All 1,000 cap-9 inputs were already sorted and read
+9 of 64 rows. The 64-task pilot overlaps the 1k roster. This is not a
+speed measurement. Keep the production stable sort until the whole
+extraction path improves.
+
+`order-packed-jan1` (isolated example, same CPU and round protocol):
+sort the top 48 bits of each monotonic finite energy key with a 16-bit
+input index, then stable-sort collision groups by the complete original
+comparator. All synthetic full orders matched by identity. At 1,293 rows,
+packed/stable paired time ratios over two runs were 0.53–0.55 for distinct
+energies and 0.53–0.64 for 500 energy levels, but 1.23–1.26 for eight
+levels and 1.36–1.46 when presorted. The distinct case saved about 13 µs
+per sort, not enough to justify a new path without evidence in extraction.
 
 ## Exact axis reuse in candidate geometry: test only (2026-12-31)
 
