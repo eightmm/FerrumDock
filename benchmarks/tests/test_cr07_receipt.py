@@ -61,6 +61,24 @@ class DiagnosticReceipt(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check(lines, 0, code)
 
+    def test_rejects_blank_and_mixed_records_inside_prefix_group(self):
+        for serial in (False, True):
+            lines = self.fixture(serial, 1)
+            split = lines.index('ordinary sequential vs concurrent original chunk 1stp: '
+                                'matched through 0 requested proposals')
+            for ending in ('\n', '\r\n'):
+                with self.subTest(serial=serial, ending=ending):
+                    # Libtest separates completion from its summary with a blank line.
+                    framed = ['', *lines[:-1], '', lines[-1], '', '']
+                    result = receipt.verify(ending.join(framed).encode(), self.digest, 1, 0)
+                    self.assertEqual(result['fixture_comparisons'], 228)
+                    blank = lines[:split] + [''] + lines[split:]
+                    with self.assertRaisesRegex(ValueError, 'blank'):
+                        receipt.verify(ending.join(blank).encode(), self.digest, 1, 0)
+            mixed = '\n'.join(lines[:split]) + '\n' + '\r\n'.join(lines[split:])
+            with self.assertRaisesRegex(ValueError, 'mixed'):
+                receipt.verify(mixed.encode(), self.digest, 1, 0)
+
     def test_first_failure_keeps_fresh_replay_and_field(self):
         lines = self.fixture(serial=True, n=1)
         marker = 'fresh prefix init_cap=4 proposals=0 replay=1/1'

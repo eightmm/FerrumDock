@@ -70,7 +70,10 @@ def verify(data, ptx, replays, exit_code):
     expected = list(schedule(replays))
     # libtest and eprintln! emit physical lines. splitlines() also splits
     # vertical tabs and Unicode separators, which can mask damaged records.
-    lines = [line for line in data.decode().replace('\r\n', '\n').split('\n') if line]
+    raw = data.decode()
+    physical = raw.replace('\r\n', '\n').split('\n')
+    positions = [i for i, line in enumerate(physical) if line]
+    lines = [physical[i] for i in positions]
     label = f'test {TEST} ... '
     header = f'CR07 PTX {ptx}'
     if len(lines) < 2 or lines[0] != 'running 1 test':
@@ -95,6 +98,13 @@ def verify(data, ptx, replays, exit_code):
     completion = 'ok' if lines[1] == label + header else label + 'ok'
     if lines[-2] != completion:
         raise ValueError('CR07 test identity or completion mismatch')
+    # Libtest can pad the run and separate completion from the summary.
+    # The test itself emits a contiguous stream from the header through ok.
+    if '\r\n' in raw and re.search(r'(?<!\r)\n', raw):
+        raise ValueError('mixed LF and CRLF line endings in CR07 log')
+    for i in range(1, len(positions) - 1):
+        if positions[i] != positions[i - 1] + 1:
+            raise ValueError(f'blank line at CR07 log line {positions[i - 1] + 2}')
     actual = lines[2:-2]
     if len(expected) != len(actual):
         raise ValueError(f'incomplete or extra diagnostics: {len(actual)} vs {len(expected)}')
