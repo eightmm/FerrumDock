@@ -364,6 +364,18 @@ keeping all three seeds together (10,000 draws, PCG64 seed 20261226,
 descriptive percentile intervals, no multiplicity adjustment). Similar
 mean effort is not identical per-task work. No basis to promote the bank.
 
+A target-level diagnostic (`pb-seeds2`, 2027-01-01) groups those same
+historical labels by target, not by trial. For G6, 24/93 targets never had
+a symmetry hit in any saved Top-9 across seeds 42–44; another 18 had at
+least one saved hit but never at rank one. For G5 these counts were 22
+and 22. The same 22 targets missed the saved Top-9 in **both** arms on
+all three seeds. The two additional targets reached by the bank each hit
+only once. Conversely, 41 targets never hit Top-1 in either arm. These
+are different seeds, not a repeatability test or a combined accuracy
+score. The saved nine cannot distinguish failure to generate from loss
+before output. Inspect the pre-ranking pool before attributing the 22
+persistent misses to initialization. No RMSD or PB labels were recomputed.
+
 ### Reproduction Commands
 
 ```sh

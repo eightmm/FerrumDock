@@ -2,6 +2,27 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Ordered OPT00 kernel probes (2027-01-01)
+
+Four-fixture CUDA intervals, private builds, ten adjacent pairs against
+stock PTX `d0a2dd3a3ddd` on the RTX PRO 6000 Blackwell Max-Q. Each probe
+retained the checked fixture signatures and won 10/10 pairs. The intervals
+are block-bootstrap estimates for paired time changes, not for screening
+throughput; these are **compound** variants, not incremental savings.
+
+| Run | PTX prefix | Stock → probe ms | Paired change [95% interval] |
+| --- | --- | ---: | ---: |
+| `dexp2-live1` | `72fbbaa55591` | 497.37 → 447.52 | −9.99% [−10.13, −9.83] |
+| `rankstep1-live1` | `b9ae0f0c7afd` | 496.99 → 444.19 | −10.69% [−10.73, −10.53] |
+| `cold1-live1` | `22e6a54be185` | 496.78 → 443.45 | −10.70% [−10.76, −10.65] |
+
+The first combines pre-pair rejection with deferred radial gradients,
+explicit rounding on replay and a guarded nonzero check. The later probes
+also change dense BFGS scratch/layout and index stepping; the last changes
+identity reset. None reaches the 15% kernel-time gate. Fixture agreement
+does not prove general FP32 equivalence, sustained speed or atomic-path
+determinism. No bundled kernel or default change.
+
 ## Recovery and isolated controls (2027-01-01)
 
 `recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
