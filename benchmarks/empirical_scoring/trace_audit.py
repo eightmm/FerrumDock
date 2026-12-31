@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from strict_panel import FLAGS, atomic_json, check_inputs, digest, parse_poses, require
+from strict_panel import FLAGS, atomic_json, check_inputs, compare_files, digest, parse_poses, require
 from strict_traces import cpp_effort
 from vina127_trace import pose_delta, read
 
@@ -68,6 +68,10 @@ def analyze(full, traces):
         require(digest(parallel)==refs[t]['sha'] and digest(reference['reference'])==reference['wheel_sha'], 'reference drift')
         folder = Path(reference['directory'])
         check_inputs(folder, reference['inputs'])
+        replay = compare_files(parallel.read_text(), folder, reference['reference'])
+        require(type(refs[t]['all_match']) is int and refs[t]['all_match']==replay['all_match']
+                and refs[t]['work']==replay['work']
+                and all(type(v) is int for v in refs[t]['work'].values()), f'{t}: full output drift')
         box = json.loads((folder/'box.json').read_text())
         require(isinstance(box, dict) and isinstance(box.get('center'), list) and isinstance(box.get('size'), list)
                 and len(box['center'])==len(box['size'])==3, f'{t}: invalid box')

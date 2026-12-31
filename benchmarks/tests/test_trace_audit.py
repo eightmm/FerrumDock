@@ -90,16 +90,24 @@ def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
             wheel_sha=strict_panel.digest(wheel),
         )
 
-        serial_out = b'numerics=cpp-search-audit\nrank=1 affinity=-7.5\n'
-        parallel_out = b'numerics=cpp-search-audit\ncpu_workers=8\nrank=1 affinity=-7.5\n'
+        work = dict(proposals=8 * steps, accepted=8, extra_solves=8, search_calls=8 * calls,
+                    refinement_calls=2, score_calls=1)
+        counters = ', '.join(f'{key}: {value}' for key, value in work.items())
+        score = -7.5 if all_match else -6.0
+        parallel_out = (
+            'numerics=cpp-search-audit\ncpu_workers=8\n'
+            f'cpu_mc rng=mt19937-boost182-gcc-v1 seed=42 chains=8 probe_steps=None Work {{ {counters} }}\n'
+            'finalization=vina127 margin=0.0001 slope=1000000 energy_range=100 outside=0 total=1 best_penalty=0\n'
+            f'rank=1 affinity={score} penalty=0 coords=[[4,1,3],[4,1,3]]\n'
+        ).encode()
+        serial_out = parallel_out.replace(b'cpu_workers=8\n', b'')
         (full / f'{name}.stdout').write_bytes(parallel_out)
-        rust_search_calls = 8 * calls
         full_row = dict(
             target=name,
             status='completed', returncode=0,
             all_match=all_match,
             sha=strict_panel.digest(full / f'{name}.stdout'),
-            work=dict(search_calls=rust_search_calls),
+            work=work,
         )
         if mutate_full:
             mutate_full(name, full_row)
@@ -239,6 +247,19 @@ class TraceAuditTest(unittest.TestCase):
             full, traces, _, _ = _build_fixture(Path(d), mutate_full=fail_full)
             with self.assertRaises(ValueError):
                 analyze(full, traces)
+
+    def test_recompute_full_receipt_instead_of_trusting_summary(self):
+        for field in ('search_calls', 'accepted', 'all_match'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as d:
+                def change(name, row):
+                    if name == 'control_t':
+                        if field == 'all_match':
+                            row[field] = 2  # truthy, so the control roster still matches
+                        else:
+                            row['work'][field] += 1
+                full, traces, _, _ = _build_fixture(Path(d), mutate_full=change)
+                with self.assertRaisesRegex(ValueError, 'full output drift'):
+                    analyze(full, traces)
 
     def test_analyze_revalidates_cpp_log_and_compares_reported_counters(self):
         with self.subTest(case='legacy_missing_both_valid_log'), tempfile.TemporaryDirectory() as d:
