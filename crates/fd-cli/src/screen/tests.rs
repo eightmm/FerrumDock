@@ -3174,6 +3174,26 @@ fn resident_wide_replay_identity() {
 }
 
 #[test]
+fn continuous_tail_excludes_live_tasks_still_waiting_for_a_slot_or_grid() {
+    assert!(!resident_queue_drained(5, 2, 2));
+    assert!(!resident_queue_drained(3, 0, 2));
+    assert!(resident_queue_drained(5, 3, 2));
+    assert!(resident_queue_drained(2, 0, 2));
+    assert!(resident_queue_drained(0, 0, 0));
+}
+
+#[test]
+fn continuous_workspace_budget_uses_post_dispatch_grid_residency() {
+    let mut grids = BTreeMap::from([("idle".into(), 40), ("pinned".into(), 30)]);
+    assert_eq!(release_dispatch_grids(&mut grids, &[], 100), 30);
+    // This ticket needs 50 bytes, so dispatch has already evicted the idle grid.
+    let bytes = release_dispatch_grids(&mut grids, &["idle".into()], 100);
+    assert_eq!(bytes, 70);
+    assert_eq!(grids, BTreeMap::from([("pinned".into(), 30)]));
+    assert_eq!(release_dispatch_grids(&mut grids, &[], 100), 70);
+}
+
+#[test]
 fn continuous_oom_holds_new_dispatch_until_deferred_ticket_is_settled() {
     assert!(can_dispatch_resident(2, false, 8));
     let mut deferred = Some((2, String::from("ticket-17")));

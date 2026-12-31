@@ -3017,6 +3017,23 @@ impl SearchSink<'_> {
     }
 }
 
+fn release_dispatch_grids(
+    resident: &mut BTreeMap<String, u64>,
+    evicted: &[String],
+    budget: u64,
+) -> u64 {
+    for key in evicted {
+        resident.remove(key);
+    }
+    budget.saturating_sub(resident.values().sum())
+}
+
+// Continuous tickets contain one task each. Completed observations stay in
+// `live` until the writer takes ownership, but are not future admissions.
+fn resident_queue_drained(live: usize, active: usize, observed: usize) -> bool {
+    live.checked_sub(active) == Some(observed)
+}
+
 fn can_dispatch_resident(active: usize, deferred: bool, limit: usize) -> bool {
     !deferred && active < limit
 }
@@ -3372,10 +3389,8 @@ fn drive_loop(
 
         // C. Continuous resident slot refill or legacy batch-wave dispatch.
         if let Some(cont) = continuous.as_mut() {
-            let total_resident_grid_bytes: u64 = resident_grid_bytes.values().copied().sum();
-            let total_ws_budget_bytes = cfg
-                .device_budget_bytes
-                .saturating_sub(total_resident_grid_bytes);
+            let mut total_ws_budget_bytes =
+                release_dispatch_grids(resident_grid_bytes, &[], cfg.device_budget_bytes);
 
             let settle_continuous = |res: crate::dock::ContinuousTaskResult,
                                      continuous_tickets: &mut BTreeMap<
@@ -3547,6 +3562,7 @@ fn drive_loop(
             };
 
             let try_admit = |item: ActiveContinuousTicket,
+                             total_ws_budget_bytes: u64,
                              cont: &mut crate::dock::ContinuousResident,
                              continuous_tickets: &mut BTreeMap<usize, ActiveContinuousTicket>,
                              deferred_launch: &mut Option<(usize, ActiveContinuousTicket)>,
@@ -3617,6 +3633,7 @@ fn drive_loop(
             if let Some(item) = take_oom_retry(&mut deferred_launch, cont.active_len()) {
                 try_admit(
                     item,
+                    total_ws_budget_bytes,
                     cont,
                     &mut continuous_tickets,
                     &mut deferred_launch,
@@ -3651,11 +3668,16 @@ fn drive_loop(
                 if !ticket.evicted_grids.is_empty() {
                     cont.flush_pending_drop(&mut resident_pool);
                     resident_pool.clear_idle("resident_drop_eviction");
-                }
-                for key in &ticket.evicted_grids {
-                    grids.remove(key);
-                    resident_grid_bytes.remove(key);
-                    fresh.remove(key);
+                    for key in &ticket.evicted_grids {
+                        grids.remove(key);
+                        fresh.remove(key);
+                    }
+                    // Dispatch can make room for this very ticket by evicting grids.
+                    total_ws_budget_bytes = release_dispatch_grids(
+                        resident_grid_bytes,
+                        &ticket.evicted_grids,
+                        cfg.device_budget_bytes,
+                    );
                 }
                 let grid = grids.get(&ticket.grid_key).cloned().ok_or_else(|| {
                     exec_err("pipeline dispatched a batch whose grid is not resident")
@@ -3664,6 +3686,7 @@ fn drive_loop(
                 let item = ActiveContinuousTicket { ticket, grid, miss };
                 try_admit(
                     item,
+                    total_ws_budget_bytes,
                     cont,
                     &mut continuous_tickets,
                     &mut deferred_launch,
@@ -3676,8 +3699,14 @@ fn drive_loop(
                 )?;
             }
 
-            let no_more_refill =
-                pending.is_empty() && deferred.is_none() && deferred_launch.is_none();
+            let no_more_refill = pending.is_empty()
+                && deferred.is_none()
+                && deferred_launch.is_none()
+                && resident_queue_drained(
+                    live.len(),
+                    continuous_tickets.len(),
+                    completed_observe.len(),
+                );
             // Non-blocking advance of any chunks already finished on the GPU.
             let done_ready = cont.poll_ready(
                 |idx| &live[&idx].prepared,
@@ -3733,13 +3762,17 @@ fn drive_loop(
                     || overlap
                         .as_ref()
                         .is_some_and(|o| pending.front().is_some_and(|&idx| o.issued() > idx)));
-            let need_wait = wait_for_resident_chunk(
-                cont.has_pending(),
-                cont.active_len() >= max_active_slots,
-                can_admit_more,
-                deferred_launch.is_some(),
-                progress,
-            );
+            let retry_ready = deferred_launch
+                .as_ref()
+                .is_some_and(|(watermark, _)| cont.active_len() < *watermark);
+            let need_wait = !retry_ready
+                && wait_for_resident_chunk(
+                    cont.has_pending(),
+                    cont.active_len() >= max_active_slots,
+                    can_admit_more,
+                    deferred_launch.is_some(),
+                    progress,
+                );
             if need_wait {
                 progress = true;
                 if let Some(done) = cont.wait_one(

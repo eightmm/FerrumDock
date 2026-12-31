@@ -270,6 +270,36 @@ and descriptor validation at dimensions 6–256 passed on the host. The
 changed FFMA count, previous negative small-dimension column results and
 missing live numerical and timing tests preclude promotion.
 
+**Pair staging alternatives (2026-12-31, isolated compiler probes).**
+Starting from `d0a2dd3a…`, retain the original gradient finite and nonzero
+checks. `radial2` stores the radius and derivative; `radial1` stores only the
+derivative and recomputes the radius from unchanged coordinates. Replay
+uses `(x / r) * deriv`, never `x * (deriv / r)`. In the generated radial1
+PTX both norm paths use `sqrt_rn(fma(z,z,fma(x,x,y*y)))`. A CPU model
+matched 2,058,830 nonzero component-vector replays across the two layouts;
+intentionally splitting the replay FMAs produced a bit mismatch. This is
+not a CUDA equivalence test. The one-word layout would reduce the mean
+bucketed staged allocation from 6.80 to 3.62 MB **if** the host allocation
+were reduced. All probe hosts still allocate three words per pair.
+
+| sm_120 variant | stack B | entry spill store/load B | static LDL/STL | WARPSYNC |
+|---|---:|---:|---:|---:|
+| baseline | 624 | 528/1280 | 206/132 | 128 |
+| radial2 | 608 | 512/1244 | 199/128 | 128 |
+| radial1 | 600 | 496/1236 | 195/123 | 128 |
+| radial2 + column_all | 512 | 420/1152 | 181/110 | 128 |
+| radial1 + column_all | 496 | 404/1080 | 171/107 | 128 |
+| direct fold / skip empty tiles | 600 | 496/1236 | 195/123 | 126 / 127 |
+
+All entries use 128 registers. No entry/evaluator resource regression was
+reported by the offline comparison on sm_75, sm_89 or sm_120. The combined
+one-word variant (`59d4041f…`) increases static STG 396→410. Direct folding
+moves reductions before the Armijo bound even for rejected trials; fewer
+static synchronization sites do not imply less dynamic work. Live checks
+must cover rejected trials, reinitialization, repeated endpoints, partial
+tiles, 1,023/1,024/1,025 pairs and both sides of 64 atoms. No change to
+bundled PTX. Local probes: `data/local/six-e976c1c0/{radial1,radial_column1,direct1}`.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
