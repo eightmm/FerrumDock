@@ -141,6 +141,13 @@ Snapshot wait fell 85.36 → 36.84 s, but verification wait rose 6.68 →
 116.41 → 126.76 s. These overlapping stages cannot be added or used to
 infer causality. Keep depth 8 as a performance control, not a new default.
 
+`jan86-live1`, depth 8 → 6, had lower absolute rates than the other
+sessions: 29.42 → 28.46/s (34.00 → 35.17 ms/task). Median paired change
+−0.47%, whole-block bootstrap 95% [−16.62%, +10.51%] across ten 1k pairs.
+Median verification wait rose from 87 to 337 ms per 1k. All 44 databases
+(20,832 rows) replayed with matching effort and stored output. No evidence
+for switching to depth 6; do not pool the absolute rates across sessions.
+
 `jan82-live1`, depth 8 → 2, independently replayed 44 databases (20,832
 rows). Median 1k throughput 44.67 → 45.09/s (22.40 → 22.19 ms/task),
 paired +0.92%, five-block descriptive 95% [−5.04%, +7.13%]. Both arms
