@@ -1445,6 +1445,8 @@ impl GpuMcWorkspace {
 
     /// Consume a settled workspace. A partial upload drops it rather than
     /// exposing mixed topology. The returned workspace requires fresh seeds.
+    /// Rebinding preserves the warp policy chosen at construction. Automatic
+    /// selection still uses the current ligand and active chain count at launch.
     pub fn rebind_ligand(
         self,
         grid: &GpuReceptorGrid,
@@ -1490,7 +1492,6 @@ impl GpuMcWorkspace {
                 cuda.grid = grid.buffer_lease();
                 self.grid_id = grid.grid_id();
             }
-            cuda.warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
             let (joints, moving) = ligand.flatten_joints();
             let plan = if cuda.ordered.is_some() {
                 Some(
@@ -3433,6 +3434,23 @@ mod tests {
         assert!(ws.finish_chunk(stale).is_err());
         ws.poisoned = true;
         assert!(!ws.fits_ligand(&grid, &small, w, 4));
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_rebind_preserves_construction_warp_policy() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, ligand, _) = live_mc_fixture(&session);
+        let weights = grid.profile().default_weights();
+        // At least one explicit policy differs from the process setting.
+        for policy in [McWarpPolicy::Auto, McWarpPolicy::Fixed(McChunkMode::Warp4)] {
+            let ws = GpuMcWorkspace::with_warp_policy(&grid, &ligand, weights, 1, policy).unwrap();
+            let rebound = ws
+                .rebind_ligand_and_grid(&grid, &ligand, weights, 1)
+                .unwrap();
+            assert_eq!(rebound.cuda.as_ref().unwrap().warp_policy, policy);
+        }
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
