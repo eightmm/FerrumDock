@@ -3,22 +3,30 @@ import argparse
 from collections import Counter
 import csv
 import json
+import math
 from pathlib import Path
 import re
 
-from strict_panel import FLAGS, atomic_json, check_inputs, compare_files, digest, parse_poses, require
-from strict_traces import cpp_effort
-from vina127_trace import pose_delta, read
+from strict_panel import (FLAGS, atomic_json, check_inputs, compare_files, digest,
+                          max_solve_calls, parse_poses, require, search_schedule)
+from strict_traces import cpp_effort, prefix_calls
+from vina127_trace import FOOTER, pose_delta, read
 
 
 def first_difference(cpp, rust, *, exact=False):
     for events in (cpp,rust):
         require(re.fullmatch(r'init(?:trialhunt(?:save)?){16}', ''.join(k for k,_ in events)),
                 'incomplete 16-proposal prefix')
+        for _, values in events:
+            require(len(values) >= 9
+                    and all(type(v) in (int, float) and math.isfinite(v) for v in values)
+                    and values[0] >= 0 and float(values[0]).is_integer(),
+                    'nonfinite or malformed prefix event')
     step = 0
     for i, ((stage, a),(other,b)) in enumerate(zip(cpp,rust)):
         step += stage == 'trial'
         delta = pose_delta(a,b)
+        require(math.isfinite(delta), 'nonfinite pose delta')
         # Raw serialized values include the observer's relative-to-absolute
         # origin conversion. An ULP here is not proof of an RNG mismatch.
         if stage != other or a[:2] != b[:2] or (a != b if exact else delta > 1e-12):
@@ -30,9 +38,28 @@ def first_difference(cpp, rust, *, exact=False):
     return dict(stage='no-observed-prefix-difference')
 
 
+def _check_timing_footer(path, label):
+    text = path.read_text()
+    require(text.endswith('\n'), f'{label}: truncated stderr')
+    footer = re.fullmatch(FOOTER, text[:-1])
+    require(footer and all(math.isfinite(float(v)) for v in footer.groups()),
+            f'{label}: missing timing or unexpected stderr')
+
+
+def _check_rust_prefix(chains, ligand):
+    atoms = len(parse_poses(ligand)[0][0])
+    _, branches = search_schedule(ligand, atoms)
+    max_calls = max_solve_calls(atoms)
+    for index, events in enumerate(chains):
+        prefix_calls(events, index, branches, max_calls)
+
+
 def analyze(full, traces):
     plan = json.loads((traces/'plan.json').read_text())
     original = json.loads((full/'plan.json').read_text())
+    for key in ('binary', 'driver'):
+        require(isinstance(plan.get(key), str) and re.fullmatch(r'[0-9a-f]{64}', plan[key]),
+                f'invalid {key} build digest')
     require(plan['full']==digest(full/'plan.json') and plan['attempts']==digest(full/'attempts.jsonl')
             and plan['binary']==original['binary'] and original.get('flags')==FLAGS, 'full run drift')
     ref_rows = list(map(json.loads,(full/'attempts.jsonl').read_text().splitlines()))
@@ -42,6 +69,16 @@ def analyze(full, traces):
     require(all(r.get('status')=='completed' and 'error' not in r
                 and type(r.get('returncode')) is int and r['returncode']==0
                 for r in refs.values()), 'failed full run')
+    for t, row in refs.items():
+        parallel = full/f'{t}.stdout'
+        reference = original['targets'][t]
+        require(digest(parallel)==row['sha'] and digest(reference['reference'])==reference['wheel_sha'], 'reference drift')
+        folder = Path(reference['directory'])
+        check_inputs(folder, reference['inputs'])
+        replay = compare_files(parallel.read_text(), folder, reference['reference'])
+        require(type(row['all_match']) is int and row['all_match']==replay['all_match']
+                and row['work']==replay['work']
+                and all(type(v) is int for v in row['work'].values()), f'{t}: full output drift')
     require(plan['mismatches']==sorted(k for k,r in refs.items() if not r['all_match']) and
             plan['controls']==sorted(k for k,r in refs.items() if r['all_match'])[:4], 'roster drift')
     keys = plan['mismatches']+plan['controls']
@@ -65,16 +102,12 @@ def analyze(full, traces):
         first = len(chains)
         parallel = full/f'{t}.stdout'
         reference = original['targets'][t]
-        require(digest(parallel)==refs[t]['sha'] and digest(reference['reference'])==reference['wheel_sha'], 'reference drift')
         folder = Path(reference['directory'])
-        check_inputs(folder, reference['inputs'])
-        replay = compare_files(parallel.read_text(), folder, reference['reference'])
-        require(type(refs[t]['all_match']) is int and refs[t]['all_match']==replay['all_match']
-                and refs[t]['work']==replay['work']
-                and all(type(v) is int for v in refs[t]['work'].values()), f'{t}: full output drift')
         box = json.loads((folder/'box.json').read_text())
         require(isinstance(box, dict) and isinstance(box.get('center'), list) and isinstance(box.get('size'), list)
-                and len(box['center'])==len(box['size'])==3, f'{t}: invalid box')
+                and len(box['center'])==len(box['size'])==3
+                and all(type(v) in (int, float) and math.isfinite(v) for v in box['center'] + box['size'])
+                and all(v > 0 for v in box['size']), f'{t}: invalid box')
         expected_args = {
             'cpp': [str(folder), '42', *map(str, box['center']+box['size']), '8', '0'],
             'serial': [str(folder), *base],
@@ -104,13 +137,18 @@ def analyze(full, traces):
                     f'{t}: C++ effort receipt mismatch')
         cpp, calls = read(cpp_log, True)
         require(calls==sum(effort['chain_calls']), f'{t}: C++ call total drift')
-        rust, _ = read(traces/f'{t}.observed.stderr',False,dock_only=True)
+        _check_timing_footer(traces/f'{t}.serial.stderr', f'{t}: serial')
+        observed_log = traces/f'{t}.observed.stderr'
+        require(observed_log.read_text().endswith('\n'), f'{t}: truncated observed stderr')
+        rust, _ = read(observed_log,False,dock_only=True)
         require(len(cpp)==len(rust)==8,'missing chain')
+        _check_rust_prefix(rust, folder/'ligand.pdbqt')
         for i, (left,right) in enumerate(zip(cpp,rust,strict=True)):
             raw = first_difference(left, right, exact=True)
             chains.append(dict(target=t,chain=i,**first_difference(left,right),
                                **{'raw_'+k:v for k,v in raw.items()}))
         scores = [float(line) for line in (traces/f'{t}.cpp').read_text().splitlines() if line.strip()]
+        require(all(math.isfinite(s) for s in scores), f'{t}: nonfinite C++ score')
         wheel = [s for _,s in parse_poses(reference['reference'])]
         targets.append(dict(target=t,all_ranks_match=refs[t]['all_match'],cpu_trace_exact=True,
             parallel_exact=True,cpp_calls=calls,rust_calls=refs[t]['work']['search_calls'],

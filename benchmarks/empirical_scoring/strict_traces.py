@@ -12,6 +12,22 @@ from strict_panel import (FLAGS, atomic_json, check_inputs, digest, max_solve_ca
 from vina127_trace import read
 
 
+def prefix_calls(events, index, branches, max_calls):
+    """Validate a full 16-proposal prefix even after the first trace divergence."""
+    stages = ''.join(stage for stage, _ in events)
+    require(re.fullmatch(r'inittrialhuntsave(?:trialhunt(?:save)?){15}', stages),
+            f'chain {index}: incomplete prefix')
+    calls = 0
+    for stage, values in events:
+        count = int(values[0])
+        require(len(values) == 9 + branches, f'chain {index}: wrong torsion count')
+        delta = count - calls
+        valid = 2 <= delta <= max_calls if stage in ('hunt', 'save') else delta == 0
+        require(valid, f'chain {index}: invalid {stage} effort')
+        calls = count
+    return calls
+
+
 def cpp_effort(log, ligand):
     """Check each full-chain receipt against its own observed prefix and ligand schedule."""
     atoms = len(parse_poses(ligand)[0][0])
@@ -25,17 +41,7 @@ def cpp_effort(log, ligand):
     offset = 0
     chain_calls = []
     for index, events in enumerate(chains):
-        stages = ''.join(stage for stage, _ in events)
-        require(re.fullmatch(r'inittrialhuntsave(?:trialhunt(?:save)?){15}', stages),
-                f'chain {index}: incomplete prefix')
-        calls = 0
-        for stage, values in events:
-            count = int(values[0])
-            require(len(values) == 9 + branches, f'chain {index}: wrong torsion count')
-            delta = count - calls
-            valid = 2 <= delta <= max_calls if stage in ('hunt', 'save') else delta == 0
-            require(valid, f'chain {index}: invalid {stage} effort')
-            calls = count
+        calls = prefix_calls(events, index, branches, max_calls)
         # The shared reader sums calls and discards global_steps. Bind the
         # original footer to this chain, before the next initialization.
         offset += len(events)

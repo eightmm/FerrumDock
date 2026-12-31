@@ -47,6 +47,15 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   with `compare_files(..., serial=True)`; parallel remains the default.
   The initial parser failure stands. Not an every-step trajectory comparison,
   independent accuracy measurement or GPU qualification.
+- P0-05 audit hardening (2027-01-01): recheck full outputs and input
+  digests **before** choosing four controls, including targets outside the
+  trace subset. Validate the entire Rust prefix with the C++ stage, call
+  delta and torsion rules, even after divergence. Reject malformed build
+  digests, truncated timing receipts and nonfinite values. The 22 malformed
+  cases and three digest cases accepted before the fix were rejected.
+  Historical `trace54-1` retained 378 divergent chains out of 432;
+  `trace139-jan1` separately passed the new prefix checks on 1,112 chains
+  and 50,093 events. Digest syntax does not authenticate a retired binary.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.

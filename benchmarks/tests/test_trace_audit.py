@@ -51,7 +51,8 @@ def _rust_chain(chain_index):
 
 
 def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
-                   legacy_cpp_row=False, mutate_attempt=None, mutate_full=None):
+                   legacy_cpp_row=False, mutate_attempt=None, mutate_full=None,
+                   extra_controls=0, mutate_files=None):
     steps = 105 * 122  # 2 atoms, 1 active branch
     calls = 2 * steps + 2
     base_flags = strict_panel.FLAGS.copy()
@@ -68,7 +69,10 @@ def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
     ref_bin.write_text('ref-binary')
     cpp_bin.write_text('cpp-binary')
 
-    specs = [('mismatch_t', 0), ('control_t', 1)]
+    specs = [('mismatch_t', 0), ('control_t', 1)] + [(f'control_{i}', 1) for i in range(extra_controls)]
+    mismatches = sorted(name for name, ok in specs if not ok)
+    controls = sorted(name for name, ok in specs if ok)[:4]
+    selected = set(mismatches + controls)
     plan_targets = {}
     full_rows = []
     trace_rows = []
@@ -109,9 +113,15 @@ def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
             sha=strict_panel.digest(full / f'{name}.stdout'),
             work=work,
         )
+        if mutate_files:
+            mutate_files(name, full, traces, tdir)
+            full_row['sha'] = strict_panel.digest(full / f'{name}.stdout')
         if mutate_full:
             mutate_full(name, full_row)
         full_rows.append(full_row)
+
+        if name not in selected:
+            continue
 
         # Write trace outputs
         diverge = (all_match == 0 and mismatch_diverges)
@@ -138,6 +148,8 @@ def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
             err_path = traces / f'{name}.{arm}.stderr'
             out_path.write_text(arm_files[arm][0])
             err_path.write_text(arm_files[arm][1])
+            if mutate_files:
+                mutate_files(f'{name}.{arm}', full, traces, tdir)
             row = dict(
                 target=name,
                 arm=arm,
@@ -163,8 +175,8 @@ def _build_fixture(root, *, mismatch_diverges=True, cpp_steps_override=None,
         attempts=strict_panel.digest(full / 'attempts.jsonl'),
         binary=strict_panel.digest(ref_bin),
         driver=strict_panel.digest(cpp_bin),
-        mismatches=['mismatch_t'],
-        controls=['control_t'],
+        mismatches=mismatches,
+        controls=controls,
     ))
     (traces / 'attempts.jsonl').write_text('\n'.join(json.dumps(r) for r in trace_rows) + '\n')
     return full, traces, steps, calls
@@ -347,5 +359,128 @@ class TraceAuditTest(unittest.TestCase):
                 if name == 'control_t' and arm == 'cpp':
                     row['cmd'][-1] = '16'
             full, traces, _, _ = _build_fixture(Path(d), mutate_attempt=bad_cpp)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+    def test_plan_requires_build_digests_even_when_receipts_agree(self):
+        for key, value in (('binary', 'not-a-hash'), ('driver', None), ('driver', '0' * 63)):
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as d:
+                full, traces, _, _ = _build_fixture(Path(d))
+                plan = json.loads((traces / 'plan.json').read_text())
+                if key == 'binary':
+                    original = json.loads((full / 'plan.json').read_text())
+                    original[key] = value
+                    (full / 'plan.json').write_text(json.dumps(original))
+                    plan['full'] = strict_panel.digest(full / 'plan.json')
+                plan[key] = value
+                (traces / 'plan.json').write_text(json.dumps(plan))
+                with self.assertRaisesRegex(ValueError, 'build digest'):
+                    analyze(full, traces)
+
+    def test_prefix_rejects_nonfinite_values(self):
+        state = [0., 0., 0., 0., 0., 1., 0., 0., 0.]
+        events = [('init', state)] + [('trial', state), ('hunt', state)] * 16
+        for idx, value in ((2, float('nan')), (5, float('nan')), (1, float('inf')), (2, float('inf'))):
+            bad = events.copy()
+            bad[0] = ('init', [*state[:idx], value, *state[idx + 1:]])
+            for exact in (False, True):
+                with self.subTest(idx=idx, value=value, exact=exact), self.assertRaises(ValueError):
+                    first_difference(bad, bad if value == float('inf') else events, exact=exact)
+        # Nonfinite value after an earlier divergence must still fail closed.
+        diverged = events.copy()
+        diverged[2] = ('hunt', [2., *state[1:]])
+        diverged[-1] = ('hunt', [0., 0., float('nan'), *state[3:]])
+        with self.assertRaises(ValueError):
+            first_difference(events, diverged)
+
+    def test_analyze_rejects_unselected_full_target_roster_drift(self):
+        with self.subTest(case='valid_extra_controls'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d), extra_controls=4)
+            targets, _ = analyze(full, traces)
+            self.assertEqual(len(targets), 5)
+
+        with self.subTest(case='hidden_mismatch_in_unselected_control'), tempfile.TemporaryDirectory() as d:
+            def hide_mismatch(name, full_dir, _traces_dir, _tdir):
+                if name == 'control_t':
+                    path = full_dir / f'{name}.stdout'
+                    path.write_bytes(path.read_bytes().replace(b'affinity=-7.5', b'affinity=-6.0'))
+            full, traces, _, _ = _build_fixture(Path(d), extra_controls=4, mutate_files=hide_mismatch)
+            with self.assertRaisesRegex(ValueError, 'full output drift'):
+                analyze(full, traces)
+
+        with self.subTest(case='non_int_all_match_in_unselected_control'), tempfile.TemporaryDirectory() as d:
+            def bool_match(name, row):
+                if name == 'control_t':
+                    row['all_match'] = True
+            full, traces, _, _ = _build_fixture(Path(d), extra_controls=4, mutate_full=bool_match)
+            with self.assertRaisesRegex(ValueError, 'full output drift'):
+                analyze(full, traces)
+
+        with self.subTest(case='drifted_input_in_unselected_control'), tempfile.TemporaryDirectory() as d:
+            full, traces, _, _ = _build_fixture(Path(d), extra_controls=4)
+            (Path(d) / 'control_t' / 'ligand.pdbqt').write_text(_ligand_text() + 'REMARK drift\n')
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+    def test_analyze_validates_stderr_footers_and_rust_prefix_effort(self):
+        bad_serial_stderrs = (
+            '',
+            'timing setup_s=0.1 dock_and_output_s=1.0',
+            'timing setup_s=nan dock_and_output_s=1.0\n',
+            'timing setup_s=-0.1 dock_and_output_s=1.0\n',
+            'warning: fallback\ntiming setup_s=0.1 dock_and_output_s=1.0\n',
+        )
+        for text in bad_serial_stderrs:
+            with self.subTest(serial_stderr=text), tempfile.TemporaryDirectory() as d:
+                def bad_serial(tag, _full_dir, traces_dir, _tdir):
+                    if tag == 'control_t.serial':
+                        (traces_dir / 'control_t.serial.stderr').write_text(text)
+                full, traces, _, _ = _build_fixture(Path(d), mutate_files=bad_serial)
+                with self.assertRaises(ValueError):
+                    analyze(full, traces)
+
+        with self.subTest(case='truncated_observed_stderr_newline'), tempfile.TemporaryDirectory() as d:
+            def drop_nl(tag, _full_dir, traces_dir, _tdir):
+                if tag == 'control_t.observed':
+                    p = traces_dir / 'control_t.observed.stderr'
+                    p.write_text(p.read_text().rstrip('\n'))
+            full, traces, _, _ = _build_fixture(Path(d), mutate_files=drop_nl)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='rust_missing_step1_save_on_divergent_chain'), tempfile.TemporaryDirectory() as d:
+            def drop_save(tag, _full_dir, traces_dir, _tdir):
+                if tag == 'mismatch_t.observed':
+                    p = traces_dir / 'mismatch_t.observed.stderr'
+                    p.write_text(p.read_text().replace('save 4 0 0 0 0 1 0 0 0 0 # chain=0\n', '', 1))
+            full, traces, _, _ = _build_fixture(Path(d), mutate_files=drop_save)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='rust_impossible_effort_after_divergence'), tempfile.TemporaryDirectory() as d:
+            def bad_rust_calls(tag, _full_dir, traces_dir, _tdir):
+                if tag == 'mismatch_t.observed':
+                    p = traces_dir / 'mismatch_t.observed.stderr'
+                    p.write_text(p.read_text().replace('hunt 8 0 0 0 0 1 0 0 0 0 # chain=0\n',
+                                                       'hunt 7 0 0 0 0 1 0 0 0 0 # chain=0\n', 1))
+            full, traces, _, _ = _build_fixture(Path(d), mutate_files=bad_rust_calls)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='rust_wrong_torsion_count_after_divergence'), tempfile.TemporaryDirectory() as d:
+            def bad_rust_torsion(tag, _full_dir, traces_dir, _tdir):
+                if tag == 'mismatch_t.observed':
+                    p = traces_dir / 'mismatch_t.observed.stderr'
+                    p.write_text(p.read_text().replace('hunt 8 0 0 0 0 1 0 0 0 0 # chain=0\n',
+                                                       'hunt 8 0 0 0 0 1 0 0 0 # chain=0\n', 1))
+            full, traces, _, _ = _build_fixture(Path(d), mutate_files=bad_rust_torsion)
+            with self.assertRaises(ValueError):
+                analyze(full, traces)
+
+        with self.subTest(case='nonfinite_cpp_score'), tempfile.TemporaryDirectory() as d:
+            def nan_score(tag, _full_dir, traces_dir, _tdir):
+                if tag == 'control_t.cpp':
+                    (traces_dir / 'control_t.cpp').write_text('nan\n')
+            full, traces, _, _ = _build_fixture(Path(d), mutate_files=nan_score)
             with self.assertRaises(ValueError):
                 analyze(full, traces)
