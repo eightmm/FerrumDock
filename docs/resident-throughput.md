@@ -339,6 +339,31 @@ four-warp cache needs a matching launch bound, static plus dynamic admission,
 separate OPT00 global sizing with a non-null empty allocation and live checks.
 The generic ordered route still needs three words. No speed or parity claim.
 
+**Isolated host sizing replay (21f0ac80, 2026-12-31).** The F1 and G1
+experiments bind each host prefix to a specific PTX digest before module
+load. For each family four crossed/stock images were rejected before the
+mock driver, two matched controls reached it. On the same 100k descriptors
+at 1,024 chains the release host estimators gave these mean global workspace
+requests in bytes. Each case checked pinned size and unchanged components
+against the original row. These are not allocation traces or process VRAM.
+
+| Staged OPT00 layout | Exact | Bucket | Bucket vs XYZ |
+|---|---:|---:|---:|
+| XYZ | 4,554,840 | 6,801,655 | — |
+| F1 prefix 256 | 1,804,329 | 2,566,795 | −62.26% |
+| F1 prefix 384 | 1,666,618 | 2,366,873 | −65.20% |
+| G1 prefix 256 | 1,510,543 | 2,330,096 | −65.74% |
+| G1 prefix 384 | 1,372,832 | 2,130,175 | −68.68% |
+
+G1 additionally uses five vectors and a square Hessian without L-BFGS ring
+padding. At sm_120 both G1 probes used 128 registers, 520 B stack, 420/1168 B
+spill stores/loads and 52/48 B evaluator spills: **worse than F1** despite
+smaller global requests. CPU layout checks (8,032 cases across dimensions
+6–256) and synthetic capacity checks do not execute device indexing. Live
+rebind across grids, reduced chain counts, budget exhaustion, numerical and
+artifact parity, and throughput are still required. No shipped kernel change.
+Local evidence: `data/local/six-e976c1c0/{guard-roster1,dense-roster1,shared-audit4,rebound-preflight2}`.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
