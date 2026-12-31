@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "empirical_scoring/leakage_audit.
 sys.path.insert(0, str(SCRIPT.parent))
 try:
     import leakage_audit as audit
+    import independent_panel as panel
 finally:
     sys.path.pop(0)
 
@@ -19,6 +21,134 @@ finally:
 def target(tid, seq, smiles="CC", scaffold=""):
     return {"target_id": tid, "pdb": audit.pdb_code(tid), "chains": {"A": seq},
             "smiles": smiles, "scaffold": scaffold}
+
+
+def pb308_fixture(manifest, prefix='1', residue='ALA', smiles='CC'):
+    rows = []
+    for i in range(308):
+        tid = f'{prefix}{i:03d}_AAA'
+        folder = manifest.parent / tid
+        folder.mkdir()
+        row = dict(target_id=tid, ligand_identity_match=i >= 5)
+        for name, text in [('ligand', f'REMARK SMILES {smiles}\n'),
+                           ('receptor', f'ATOM      1  CA  {residue} A   1\n')]:
+            path = folder / (name + '.pdbqt')
+            path.write_text(text)
+            row[name + '_pdbqt'] = str(path)
+            row[name + '_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        rows.append(row)
+    doc = dict(schema_version='pb2-308-prepared-manifest-v1', roster_count=308,
+               targets=rows, identity_mismatch_targets=[r['target_id'] for r in rows[:5]],
+               targets_sha256=hashlib.sha256(json.dumps(rows, sort_keys=True,
+                                                       separators=(',', ':')).encode()).hexdigest())
+    manifest.write_text(json.dumps(doc))
+    ids = '\n'.join(row['target_id'] for row in rows).encode()
+    return doc, hashlib.sha256(ids).hexdigest()
+
+
+class IndependentPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.dev = [target('1abc', 'A' * 10, 'CC', 'ring')]
+        self.held = [target('2abc', 'G' * 10, 'CN')]
+        self.pb = [target('3abc', 'C' * 10, 'CO')]
+        self.clean = target('4abc', 'W' * 10, 'CF')
+
+    def check(self, rows):
+        return panel._compare('External 1', rows, self.dev, self.held, self.pb)
+
+    def test_whole_roster_gate_retains_all_reasons_and_pairs(self):
+        self.assertTrue(self.check([self.clean])['passed'])
+        rows = [self.clean, target('1ABC_X', 'AAAWGGGWWW', 'CO', 'ring'),
+                target('5abc', 'WWWWWWWWWW', 'CN')]
+        report = self.check(rows)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['roster_count'], 3)
+        self.assertEqual(report['decisions'], {'1ABC_X': 'FAIL', '4abc': 'PASS', '5abc': 'FAIL'})
+        self.assertEqual(report['target_ids'], ['1ABC_X', '4abc', '5abc'])
+        self.assertEqual(report['exclusions'], {
+            '1ABC_X': {
+                'panel_v2_dev': ['exact_pdb_overlap', 'same_murcko_scaffold', 'seq_ratio_ge_0_30'],
+                'panel_v2_held_out': ['seq_ratio_ge_0_30'],
+                'pb2_308': ['exact_smiles_overlap'],
+            },
+            '5abc': {'panel_v2_held_out': ['exact_smiles_overlap']},
+        })
+        for comparison in report['comparisons'].values():
+            self.assertEqual(len(comparison['pairs']), 3)
+        self.assertEqual(report, self.check(rows[::-1]))
+
+    def test_missing_evidence_blocks_either_side(self):
+        missing = target('5abc', 'WX', '')
+        missing['ligand_error'] = 'unresolved_ligand_identity'
+        report = self.check([self.clean, missing])
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['exclusions']['5abc']['pb2_308'],
+                         ['unresolved_ligand_identity', 'unknown_residue'])
+        self.pb.append(missing)
+        report = self.check([self.clean])
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['exclusions']['4abc'], {'pb2_308': ['incomplete_reference']})
+        self.assertEqual(report['decisions']['4abc'], 'BLOCKED')
+        self.assertEqual(self.check(self.dev)['decisions']['1abc'], 'FAIL')
+        self.assertEqual(report['comparisons']['pb2_308']['missing_train'],
+                         {'5abc': ['unresolved_ligand_identity', 'unknown_residue']})
+        self.held.clear()
+        with self.assertRaisesRegex(ValueError, 'empty'):
+            self.check([self.clean])
+
+    def test_requires_named_fresh_external_roster(self):
+        for name, fresh in [('', True), ('  ', True), ('PB2-308', True), ('Panel v2', True),
+                            ('External', False), ('External', 1), ('External', None)]:
+            with self.assertRaisesRegex(ValueError, 'fresh named'):
+                panel.external_name({'name': name, 'fresh': fresh})
+        with self.assertRaisesRegex(ValueError, 'full PB2'):
+            audit.load_pb308({'targets': []})
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            self.check([self.clean, self.clean])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            panel.unique_keys([('targets', []), ('targets', [])])
+
+    def test_file_preflight_preserves_frozen_pb_exclusions_and_rejects_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = Namespace(external_manifest=root / 'external.json', external_targets=root,
+                             panel_v2_targets=root, pb2_manifest=root / 'pb.json', out=root / 'out.json')
+
+            def prepared(tid, residue, smiles):
+                directory = root / tid
+                directory.mkdir()
+                files = {}
+                for name, text in [('receptor.pdbqt', f'ATOM      1  CA  {residue} A   1\n'),
+                                   ('ligand.pdbqt', f'REMARK SMILES {smiles}\n')]:
+                    (directory / name).write_text(text)
+                    files[name] = {'sha256': hashlib.sha256(text.encode()).hexdigest()}
+                return dict(target_id=tid, files=files, ligand_identity_match=True)
+
+            rows = [dict(prepared('1abc', 'ALA', 'CC'), split='dev'),
+                    dict(prepared('2abc', 'GLY', 'CN'), split='held_out')]
+            manifest = root / 'panel.json'
+            manifest.write_text(json.dumps({'targets': {r['target_id']: r for r in rows}}))
+            external = dict(name='External 1', fresh=True, targets=[prepared('4abc', 'TRP', 'CF')])
+            args.external_manifest.write_text(json.dumps(external))
+            doc, ids_sha = pb308_fixture(args.pb2_manifest, '3', 'CYS', 'CO')
+            with patch.object(panel, 'PANEL', manifest), \
+                    patch.object(panel, 'PANEL_SHA256', hashlib.sha256(manifest.read_bytes()).hexdigest()), \
+                    patch.object(audit, 'PB308_IDS_SHA256', ids_sha), \
+                    patch.object(audit, 'ligand_keys', side_effect=lambda smiles: (smiles, '', '')):
+                self.assertEqual(panel.run(args), 1)
+                report = json.loads(args.out.read_text())
+                self.assertFalse(report['passed'])
+                self.assertEqual(report['comparisons']['pb2_308']['train_count'], 308)
+                self.assertEqual(sorted(report['comparisons']['pb2_308']['missing_train']),
+                                 doc['identity_mismatch_targets'])
+                self.assertEqual(report['exclusions'], {'4abc': {'pb2_308': ['incomplete_reference']}})
+                (root / '4abc/ligand.pdbqt').write_text('changed')
+                with self.assertRaisesRegex(ValueError, 'ligand.*digest'):
+                    panel.run(args)
+                external['targets'].append(dict(external['targets'][0], target_id='4ABC'))
+                args.external_manifest.write_text(json.dumps(external))
+                with self.assertRaisesRegex(ValueError, 'duplicate'):
+                    panel.run(args)
 
 
 class LeakageAuditTests(unittest.TestCase):
@@ -32,29 +162,12 @@ class LeakageAuditTests(unittest.TestCase):
     def test_pb308_preserves_unresolved_identity_and_checks_input_hashes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            rows = []
-            for i in range(308):
-                tid = f'1{i:03d}_AAA'
-                folder = root / tid
-                folder.mkdir()
-                row = dict(target_id=tid, ligand_identity_match=i >= 5)
-                for name, text in [('ligand', 'REMARK SMILES CC\n'),
-                                   ('receptor', 'ATOM      1  CA  ALA A   1\n')]:
-                    path = folder / (name + '.pdbqt')
-                    path.write_text(text)
-                    row[name + '_pdbqt'] = str(path)
-                    row[name + '_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
-                rows.append(row)
             manifest = root / 'prepared_manifest.json'
-            doc = dict(schema_version='pb2-308-prepared-manifest-v1', roster_count=308,
-                       targets=rows, identity_mismatch_targets=[r['target_id'] for r in rows[:5]],
-                       targets_sha256=hashlib.sha256(json.dumps(rows, sort_keys=True,
-                                                               separators=(',', ':')).encode()).hexdigest())
-            manifest.write_text(json.dumps(doc))
+            doc, ids_sha = pb308_fixture(manifest)
+            rows = doc['targets']
             with self.assertRaisesRegex(ValueError, 'frozen 308'):
                 audit.load_pb2(manifest)
-            fixture_ids = '\n'.join(row['target_id'] for row in rows).encode()
-            ids_patch = patch.object(audit, 'PB308_IDS_SHA256', hashlib.sha256(fixture_ids).hexdigest())
+            ids_patch = patch.object(audit, 'PB308_IDS_SHA256', ids_sha)
             ids_patch.start()
             self.addCleanup(ids_patch.stop)
             with patch.object(audit, 'ligand_keys', return_value=('CC', '', '')):

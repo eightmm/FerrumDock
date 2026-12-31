@@ -154,7 +154,25 @@ def load_panel_v2(manifest_path: Path, targets_root: Path) -> tuple[list[dict], 
 PB308_IDS_SHA256 = '1afa060af2a2c597ec4192da200bcf5a55ea3fb870a0b2b142aab6831541c3d8'
 
 
-def _pb308(doc: dict) -> list[dict]:
+def verified_target(tid: str, paths: dict, digests: dict, identity_match: bool) -> dict:
+    """Read the exact prepared inputs used for both the digest and the audit."""
+    text = {}
+    for kind in ('receptor', 'ligand'):
+        path = paths[kind]
+        data = path.read_bytes()
+        if path.parent.name != tid or hashlib.sha256(data).hexdigest() != digests[kind]:
+            raise ValueError(f'{tid}: {kind} identity or digest mismatch')
+        text[kind] = data.decode()
+    # Never substitute an unsealed SDF or certify a mismatched graph.
+    canon, scaffold, error = (ligand_keys(_smiles(text['ligand'])) if identity_match
+                              else ('', '', 'unresolved_ligand_identity'))
+    return dict(target_id=tid, pdb=pdb_code(tid), chains=_chains(text['receptor'], True),
+                smiles=canon, scaffold=scaffold, ligand_error=error)
+
+
+def load_pb308(doc: dict) -> list[dict]:
+    if doc.get('schema_version') != 'pb2-308-prepared-manifest-v1':
+        raise ValueError('full PB2-308 prepared manifest required')
     rows = doc['targets']
     blob = json.dumps(rows, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     if hashlib.sha256(blob).hexdigest() != doc['targets_sha256']:
@@ -171,25 +189,16 @@ def _pb308(doc: dict) -> list[dict]:
     result = []
     for row in rows:
         tid = row['target_id']
-        text = {}
-        for kind in ('receptor', 'ligand'):
-            path = Path(row[kind + '_pdbqt'])
-            data = path.read_bytes()
-            if path.parent.name != tid or hashlib.sha256(data).hexdigest() != row[kind + '_sha256']:
-                raise ValueError(f'{tid}: {kind} identity or digest mismatch')
-            text[kind] = data.decode()
-        # Never substitute an unsealed SDF or certify a mismatched graph.
-        canon, scaffold, error = (ligand_keys(_smiles(text['ligand'])) if row['ligand_identity_match']
-                                  else ('', '', 'unresolved_ligand_identity'))
-        result.append(dict(target_id=tid, pdb=pdb_code(tid), chains=_chains(text['receptor'], True),
-                           smiles=canon, scaffold=scaffold, ligand_error=error))
+        paths = {kind: Path(row[kind + '_pdbqt']) for kind in ('receptor', 'ligand')}
+        digests = {kind: row[kind + '_sha256'] for kind in ('receptor', 'ligand')}
+        result.append(verified_target(tid, paths, digests, row['ligand_identity_match']))
     return result
 
 
 def load_pb2(manifest_path: Path) -> list[dict]:
     doc = json.loads(manifest_path.read_text())
     if doc.get('schema_version') == 'pb2-308-prepared-manifest-v1':
-        return _pb308(doc)
+        return load_pb308(doc)
     raw = doc['targets']
     return [
         load_target(t, Path(t["target_dir"]) if t.get("target_dir") else manifest_path.parent / t["target_id"])

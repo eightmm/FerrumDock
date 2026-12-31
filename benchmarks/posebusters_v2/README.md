@@ -106,6 +106,22 @@ both Panel splits have already been examined; this is an overlap diagnostic,
 not a blind test, a quality score or permission to shrink the 308 denominator.
 Keep pair-level results private. A different preparation requires a fresh audit.
 
+**CH95 external roster preflight.** `benchmarks/empirical_scoring/independent_panel.py`
+checks a named external roster against both frozen Panel splits and PB2-308.
+Use `--external-manifest FILE --external-targets DIR --panel-v2-targets DIR
+--pb2-manifest FILE --out NEW.json` from the repository root. The external
+manifest needs a name, a `fresh: true` declaration, and a `targets` list with
+`target_id`, boolean `ligand_identity_match` and `files` indexed by
+`receptor.pdbqt` and `ligand.pdbqt`, each with a `sha256` string. Inputs are
+under `DIR/target_id/`. Keep the output private. Freshness is a declaration,
+not proof of blindness. A detected overlap is FAIL; missing evidence without
+an observed overlap is BLOCKED. Exit 1 preserves the complete report for
+both; exit 2 means invalid inputs. The current reference has **36 incomplete
+PB2 records**, so no external roster can yet receive a strict PASS. Do not
+drop these records; qualifying requires reviewed additional evidence and a
+new reference version. Two negative controls (known overlap, missing input
+evidence) exercised 858 comparisons; no independent docking was performed.
+
 **Separate side-chain recovery experiment (Speed37).** Keep the frozen 139-target
 pocket comparison unchanged. For rejected inputs only, test offline PDBFixer
 1.12.0 / OpenMM 8.6.0 CPU with fixed existing atoms and seed 42. No reference
