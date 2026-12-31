@@ -176,15 +176,30 @@ fn probe_table_and_site_mapping_match_the_xs_registry() {
         sites.iter().map(|site| site.0).collect::<Vec<_>>(),
         [0, 2, 3, 4, 5, 6]
     );
-    let built = system(&molecule, wide_box());
-    for (site, (index, kind)) in built.ligand_sites.iter().zip(sites) {
-        assert_eq!(
-            *site,
-            XsSiteTemplate::from_type_id(index, kind as u8).unwrap()
-        );
+    let receptor: PreparedMolecule = fixture!("mini_receptor");
+    let receptor_sites = receptor.to_scoring_sites();
+    assert_eq!(receptor_sites.len(), 10);
+    for profile in PROFILES {
+        let built = system_with_profile(&molecule, wide_box(), profile);
+        let template = |index, kind: XsAtomType| {
+            XsSiteTemplate::from_type_id_with_profile(index, kind as u8, profile).unwrap()
+        };
+        assert_eq!(built.receptor_sites.len(), receptor_sites.len());
+        for (site, &(index, kind)) in built.receptor_sites.iter().zip(&receptor_sites) {
+            assert_eq!(
+                *site,
+                (
+                    receptor.atoms[index].raw.position_angstrom,
+                    template(index, kind)
+                )
+            );
+        }
+        assert_eq!(built.ligand_sites.len(), sites.len());
+        for (site, &(index, kind)) in built.ligand_sites.iter().zip(&sites) {
+            assert_eq!(*site, template(index, kind));
+        }
+        assert_eq!(built.kinematics.reference_coords().len(), 7);
     }
-    assert_eq!(built.kinematics.reference_coords().len(), 7);
-    assert_eq!(built.receptor_sites.len(), 10);
 }
 
 #[test]

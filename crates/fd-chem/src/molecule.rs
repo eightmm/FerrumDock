@@ -178,11 +178,26 @@ impl<Record: PreparedAtomCoordinates> PreparedMolecule<Record> {
     /// `(atom index, XS type)` of every XS-active atom in input order.
     /// Hydrogens have no ordinary XS pair site.
     pub fn to_scoring_sites(&self) -> Vec<(usize, XsAtomType)> {
+        self.scoring_sites().collect()
+    }
+
+    fn scoring_sites(&self) -> impl Iterator<Item = (usize, XsAtomType)> + '_ {
         self.atoms
             .iter()
             .enumerate()
             .filter_map(|(index, atom)| atom.xs_type.map(|kind| (index, kind)))
-            .collect()
+    }
+
+    fn pack_scoring_sites<T>(
+        &self,
+        mut pack: impl FnMut(usize, XsAtomType) -> Result<T, EvalError>,
+    ) -> Result<Vec<T>, PrepareError> {
+        // Count only active sites so the final vector needs no growth or temporary index list.
+        let mut sites = Vec::with_capacity(self.scoring_sites().count());
+        for (index, kind) in self.scoring_sites() {
+            sites.push(pack(index, kind).map_err(PrepareError::Scoring)?);
+        }
+        Ok(sites)
     }
 
     /// Whether the torsion topology keeps the distance between two atoms
@@ -251,24 +266,14 @@ pub fn build_molecular_system_with_profile(
             "scorer profile does not match the requested profile",
         )));
     }
-    let template = |(index, kind)| scoring_template(index, kind, profile);
-    let receptor_sites = receptor
-        .to_scoring_sites()
-        .into_iter()
-        .map(|(index, kind)| {
-            Ok((
-                receptor.atoms[index].raw.position_angstrom(),
-                template((index, kind))?,
-            ))
-        })
-        .collect::<Result<_, EvalError>>()
-        .map_err(PrepareError::Scoring)?;
-    let ligand_sites: Vec<XsSiteTemplate> = ligand
-        .to_scoring_sites()
-        .into_iter()
-        .map(template)
-        .collect::<Result<_, _>>()
-        .map_err(PrepareError::Scoring)?;
+    let receptor_sites = receptor.pack_scoring_sites(|index, kind| {
+        Ok((
+            receptor.atoms[index].raw.position_angstrom(),
+            scoring_template(index, kind, profile)?,
+        ))
+    })?;
+    let ligand_sites =
+        ligand.pack_scoring_sites(|index, kind| scoring_template(index, kind, profile))?;
     let mut intra_pairs = Vec::new();
     for a in 0..ligand_sites.len() {
         for b in a + 1..ligand_sites.len() {
