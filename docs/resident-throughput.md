@@ -139,6 +139,16 @@ then 10 adjacent pairs (`ABBABAABABBABAABABBA`), four-run block bootstrap
 to −47.49). Repeat −49.89% and −48.58%; all pairs faster. Host decoding
 only; no CUDA transfer, stream wait or end-to-end speed claim.
 
+**Workspace accounting.** Run `cargo run --locked --offline -p fd-cuda
+--example mc_workspace_memory -- 1024 64 8 42 96` to inspect requests for
+one workspace (chains, atoms, torsions, moving indices, intra pairs). The
+same checked layout sizes constructor buffers and the diagnostic. The above
+example requests 3,845,308 device / 257,212 pinned host bytes for ordinary
+MC, 5,025,328 / 257,584 for ordered and 2,928,208 / 257,584 for experimental
+staged-only OPT00. Neither class of bytes includes the receptor grid,
+optional steric resources, pageable memory, allocation granularity or driver
+overhead. This is not process RSS, occupied VRAM or a safe concurrency limit.
+
 **Experimental K3a scratch capacity.** `GpuMcWorkspace::new_staged_opt00`
 uses the existing Warp4Opt00 kernel, not a new ABI. At bucket capacities
 1–64 atoms it allocates two distinct one-vector placeholders for the unused

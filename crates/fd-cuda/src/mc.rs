@@ -937,14 +937,12 @@ struct McCudaResources {
     desc_staging: crate::CudaHostPinned<u8>,
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn aligned_end<T>(offset: usize, count: usize) -> Option<usize> {
     let align = std::mem::align_of::<T>();
     let aligned = offset.checked_add(align - 1)? & !(align - 1);
     aligned.checked_add(count.checked_mul(std::mem::size_of::<T>())?)
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn desc_staging_capacity(
     atoms: usize,
     joints: usize,
@@ -1003,7 +1001,218 @@ pub(crate) fn mc_atom_scratch(chains: usize, atoms: usize, staged_opt00: bool) -
     )
 }
 
+/// Requested allocation sizes for one MC workspace, in bytes. Excludes the
+/// borrowed grid, optional steric resources, driver overhead and pageable
+/// host memory. These are allocation requests, not measured memory usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McWorkspaceMemory {
+    pub device: McDeviceMemory,
+    pub pinned_host: McPinnedHostMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McDeviceMemory {
+    /// Atoms, joints, moving indices, pairs and weights.
+    pub descriptors: usize,
+    pub config: usize,
+    pub chain_states: usize,
+    /// Current and best translations, quaternions and torsions.
+    pub poses: usize,
+    /// Trial input and output poses and the trial output summaries.
+    pub trials: usize,
+    /// Coordinates and atom gradients, including staged placeholders.
+    pub atom_scratch: usize,
+    pub optimizer_vectors: usize,
+    /// Larger of the dense Hessian and the L-BFGS history.
+    pub optimizer_aux: usize,
+    pub pair_stage: usize,
+    pub torsion_plan: usize,
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McPinnedHostMemory {
+    /// One aligned upload buffer, including the plan for ordered workspaces.
+    pub descriptor_staging: usize,
+    pub config: usize,
+    pub chain_states: usize,
+    pub poses: usize,
+    pub total_bytes: usize,
+}
+
+/// Element counts shared by the constructor and the offline estimates.
+struct McWorkspaceLayout {
+    chains: usize,
+    capacity: [usize; 4],
+    pose_torsions: usize,
+    atom_scratch: usize,
+    optimizer_vectors: usize,
+    optimizer_aux: usize,
+    pair_stage: usize,
+    plan_words: usize,
+}
+
+fn buffer_bytes<T>(elements: usize) -> Option<usize> {
+    elements.checked_mul(size_of::<T>())
+}
+
+fn sum_bytes<const N: usize>(components: [usize; N]) -> Option<usize> {
+    components.into_iter().try_fold(0, usize::checked_add)
+}
+
+impl McWorkspaceLayout {
+    fn new(chains: usize, capacity: [usize; 4], storage: McStorage) -> Option<Self> {
+        let [atoms, torsions, moving, pairs] = capacity;
+        let dim = 6usize.checked_add(torsions)?;
+        let atom_scratch = if storage == McStorage::StagedOpt00 {
+            mc_atom_scratch(chains, atoms, true)?
+        } else {
+            // The existing general device estimates allow arithmetic-only
+            // queries beyond the kernel's u32 indexing limit.
+            chains.checked_mul(atoms)?
+        };
+        let (pair_stage, plan_words) = if storage == McStorage::Ordinary {
+            (0, 0)
+        } else {
+            (
+                ordered_pair_stage_elements(chains, pairs)?,
+                torsion_plan_words(torsions, moving)?,
+            )
+        };
+        Some(Self {
+            chains,
+            capacity,
+            pose_torsions: chains.checked_mul(torsions)?.max(1),
+            atom_scratch,
+            optimizer_vectors: chains.checked_mul(8)?.checked_mul(dim)?,
+            optimizer_aux: crate::local_opt::local_opt_aux_stride(dim)?.checked_mul(chains)?,
+            pair_stage,
+            plan_words,
+        })
+    }
+
+    fn device_descriptor_counts(&self) -> [usize; 4] {
+        // Empty device arrays still need a valid address. The packed host
+        // upload only reserves space for the actual bucket capacity.
+        let [atoms, torsions, moving, pairs] = self.capacity;
+        [atoms, torsions.max(1), moving.max(1), pairs.max(1)]
+    }
+
+    fn descriptor_staging(&self) -> Option<usize> {
+        let [atoms, torsions, moving, pairs] = self.capacity;
+        desc_staging_capacity(atoms, torsions, moving, pairs, self.plan_words)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+    }
+
+    fn pose_pair_bytes(&self) -> Option<usize> {
+        // Each of the two poses has its own torsion placeholder when rigid.
+        sum_bytes([
+            buffer_bytes::<FdVec3F32>(self.chains)?,
+            buffer_bytes::<FdVec4F32>(self.chains)?,
+            buffer_bytes::<f32>(self.pose_torsions)?,
+        ])?
+        .checked_mul(2)
+    }
+
+    fn device(&self) -> Option<McDeviceMemory> {
+        let [atoms, torsions, moving, pairs] = self.device_descriptor_counts();
+        let descriptors = sum_bytes([
+            buffer_bytes::<FdLocalOptAtomF32>(atoms)?,
+            buffer_bytes::<FdTorsionJointU32>(torsions)?,
+            buffer_bytes::<u32>(moving)?,
+            buffer_bytes::<FdIntraPairU32>(pairs)?,
+            size_of::<FdVinaWeightsF32>(),
+        ])?;
+        let config = size_of::<FdMcConfigF32>();
+        let chain_states = buffer_bytes::<FdMcChainStateF32>(self.chains)?;
+        let poses = self.pose_pair_bytes()?;
+        let trials = poses.checked_add(buffer_bytes::<FdLocalOptSummaryF32>(self.chains)?)?;
+        let atom_scratch = buffer_bytes::<FdVec3F32>(self.atom_scratch)?.checked_mul(2)?;
+        let optimizer_vectors = buffer_bytes::<f32>(self.optimizer_vectors)?;
+        let optimizer_aux = buffer_bytes::<f32>(self.optimizer_aux)?;
+        let pair_stage = buffer_bytes::<f32>(self.pair_stage)?;
+        let torsion_plan = buffer_bytes::<u32>(self.plan_words)?;
+        let total_bytes = sum_bytes([
+            descriptors,
+            config,
+            chain_states,
+            poses,
+            trials,
+            atom_scratch,
+            optimizer_vectors,
+            optimizer_aux,
+            pair_stage,
+            torsion_plan,
+        ])?;
+        Some(McDeviceMemory {
+            descriptors,
+            config,
+            chain_states,
+            poses,
+            trials,
+            atom_scratch,
+            optimizer_vectors,
+            optimizer_aux,
+            pair_stage,
+            torsion_plan,
+            total_bytes,
+        })
+    }
+
+    fn memory(&self) -> Option<McWorkspaceMemory> {
+        if self.chains == 0 || self.capacity[0] == 0 {
+            return None;
+        }
+        u32::try_from(self.atom_scratch).ok()?;
+        let device = self.device()?;
+        let descriptor_staging = self.descriptor_staging()?;
+        let total_bytes = sum_bytes([
+            descriptor_staging,
+            device.config,
+            device.chain_states,
+            device.poses,
+        ])?;
+        Some(McWorkspaceMemory {
+            device,
+            pinned_host: McPinnedHostMemory {
+                descriptor_staging,
+                config: device.config,
+                chain_states: device.chain_states,
+                poses: device.poses,
+                total_bytes,
+            },
+        })
+    }
+}
+
 impl GpuMcWorkspace {
+    /// Offline allocation breakdown for [`Self::new_rust`]. Supply the maximum
+    /// chains and `[atoms, torsions, moving indices, pairs]` capacity. Returns
+    /// `None` for zero chains or atoms, an unindexable atom span or size overflow.
+    pub fn estimate_workspace_memory(
+        chains: usize,
+        capacity: [usize; 4],
+    ) -> Option<McWorkspaceMemory> {
+        McWorkspaceLayout::new(chains, capacity, McStorage::Ordinary)?.memory()
+    }
+
+    /// As [`Self::estimate_workspace_memory`] for [`Self::new_rust_ordered_with_capacity`].
+    pub fn estimate_ordered_workspace_memory(
+        chains: usize,
+        capacity: [usize; 4],
+    ) -> Option<McWorkspaceMemory> {
+        McWorkspaceLayout::new(chains, capacity, McStorage::Ordered)?.memory()
+    }
+
+    /// As [`Self::estimate_workspace_memory`] for [`Self::new_staged_opt00`].
+    /// Buckets of at most 64 atoms use shared scratch and two device placeholders.
+    pub fn estimate_staged_opt00_memory(
+        chains: usize,
+        capacity: [usize; 4],
+    ) -> Option<McWorkspaceMemory> {
+        McWorkspaceLayout::new(chains, capacity, McStorage::StagedOpt00)?.memory()
+    }
+
     /// Estimate all device allocations made by `new_rust`, with checked arithmetic.
     pub fn estimate_workspace_device_bytes(
         chains: usize,
@@ -1012,37 +1221,16 @@ impl GpuMcWorkspace {
         moving: usize,
         pairs: usize,
     ) -> Option<u64> {
-        use std::mem::size_of;
-        let dim = 6usize.checked_add(torsions)?;
-        let atom_work = chains.checked_mul(atoms)?;
-        let tor_work = chains.checked_mul(torsions)?;
-        let vec_work = chains.checked_mul(8)?.checked_mul(dim)?;
-        let hess_work = crate::local_opt::local_opt_aux_stride(dim)?.checked_mul(chains)?;
-        let mut total = 0usize;
-        for (count, size) in [
-            (atoms, size_of::<FdLocalOptAtomF32>()),
-            (torsions.max(1), size_of::<FdTorsionJointU32>()),
-            (moving.max(1), size_of::<u32>()),
-            (pairs.max(1), size_of::<FdIntraPairU32>()),
-            (1, size_of::<FdVinaWeightsF32>()),
-            (1, size_of::<FdMcConfigF32>()),
-            (chains, size_of::<FdMcChainStateF32>()),
-            (chains.checked_mul(4)?, size_of::<FdVec3F32>()),
-            (chains.checked_mul(4)?, size_of::<FdVec4F32>()),
-            (tor_work.max(1).checked_mul(4)?, size_of::<f32>()),
-            (chains, size_of::<FdLocalOptSummaryF32>()),
-            (atom_work.checked_mul(2)?, size_of::<FdVec3F32>()),
-            (vec_work, size_of::<f32>()),
-            (hess_work, size_of::<f32>()),
-        ] {
-            total = total.checked_add(count.checked_mul(size)?)?;
-        }
-        u64::try_from(total).ok()
+        let layout = McWorkspaceLayout::new(
+            chains,
+            [atoms, torsions, moving, pairs],
+            McStorage::Ordinary,
+        )?;
+        u64::try_from(layout.device()?.total_bytes).ok()
     }
 
     /// [`Self::estimate_workspace_device_bytes`] plus the deferred ordered
-    /// pair-gradient staging and torsion plan that only
-    /// [`Self::new_rust_ordered`] allocates.
+    /// pair-gradient staging and torsion plan.
     pub fn estimate_ordered_workspace_device_bytes(
         chains: usize,
         atoms: usize,
@@ -1050,10 +1238,12 @@ impl GpuMcWorkspace {
         total_moving: usize,
         pairs: usize,
     ) -> Option<u64> {
-        let stage = ordered_pair_stage_elements(chains, pairs)?.checked_mul(size_of::<f32>())?;
-        let plan = torsion_plan_words(torsions, total_moving)?.checked_mul(size_of::<u32>())?;
-        Self::estimate_workspace_device_bytes(chains, atoms, torsions, total_moving, pairs)?
-            .checked_add(u64::try_from(stage.checked_add(plan)?).ok()?)
+        let layout = McWorkspaceLayout::new(
+            chains,
+            [atoms, torsions, total_moving, pairs],
+            McStorage::Ordered,
+        )?;
+        u64::try_from(layout.device()?.total_bytes).ok()
     }
 
     /// Requested device bytes for [`Self::new_staged_opt00`]. Use the
@@ -1065,13 +1255,12 @@ impl GpuMcWorkspace {
         moving: usize,
         pairs: usize,
     ) -> Option<u64> {
-        let full =
-            Self::estimate_ordered_workspace_device_bytes(chains, atoms, torsions, moving, pairs)?;
-        let unused = mc_atom_scratch(chains, atoms, false)?
-            .checked_sub(mc_atom_scratch(chains, atoms, true)?)?;
-        full.checked_sub(
-            u64::try_from(unused.checked_mul(2 * std::mem::size_of::<FdVec3F32>())?).ok()?,
-        )
+        let layout = McWorkspaceLayout::new(
+            chains,
+            [atoms, torsions, moving, pairs],
+            McStorage::StagedOpt00,
+        )?;
+        u64::try_from(layout.device()?.total_bytes).ok()
     }
 
     /// Experimental staged Vina OPT00 workspace. Small buckets reserve no
@@ -1240,7 +1429,7 @@ impl GpuMcWorkspace {
             let num_torsions = ligand.joints.len();
             let (flat_joints, flat_moving) = ligand.flatten_joints();
             let total_moving = flat_moving.len();
-            let [cap_atoms, cap_torsions, cap_moving, cap_pairs] = match capacity_override {
+            let capacity = match capacity_override {
                 Some(cap) => {
                     if cap[0] < num_atoms
                         || cap[1] < num_torsions
@@ -1260,53 +1449,42 @@ impl GpuMcWorkspace {
                     ligand.intra_pairs.len(),
                 ],
             };
-            let dim = 6usize
-                .checked_add(cap_torsions)
-                .ok_or(CudaError::InvalidInput("dimension overflow"))?;
-            let atom_work =
-                mc_atom_scratch(max_chains, cap_atoms, storage == McStorage::StagedOpt00)
-                    .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
-            let tor_work = max_chains
-                .checked_mul(cap_torsions)
-                .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
-            let vec_work = max_chains
-                .checked_mul(8)
-                .and_then(|n| n.checked_mul(dim))
-                .ok_or(CudaError::InvalidInput("vector workspace overflow"))?;
-            let hess_work = crate::local_opt::local_opt_aux_stride(dim)
-                .and_then(|n| n.checked_mul(max_chains))
-                .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
-
-            let ordered_plan = if storage != McStorage::Ordinary {
-                let elements = ordered_pair_stage_elements(max_chains, cap_pairs)
-                    .ok_or(CudaError::InvalidInput("pair stage workspace overflow"))?;
-                let words = torsion_plan_words(cap_torsions, cap_moving)
-                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
-                let plan = uploadable_torsion_plan(&ligand.joints)
-                    .ok_or(CudaError::InvalidInput("torsion plan overflow"))?;
-                Some((elements, words, plan))
+            let layout = McWorkspaceLayout::new(max_chains, capacity, storage)
+                .ok_or(CudaError::InvalidInput("mc workspace size overflow"))?;
+            let memory = layout
+                .memory()
+                .ok_or(CudaError::InvalidInput("mc workspace size overflow"))?;
+            let staging_bytes = memory.pinned_host.descriptor_staging;
+            let ordered_plan = if layout.plan_words != 0 {
+                Some(
+                    uploadable_torsion_plan(&ligand.joints)
+                        .ok_or(CudaError::InvalidInput("torsion plan overflow"))?,
+                )
             } else {
                 None
             };
-            let plan_words = ordered_plan.as_ref().map_or(0, |(_, words, _)| *words);
-            let staging_bytes =
-                desc_staging_capacity(cap_atoms, cap_torsions, cap_moving, cap_pairs, plan_words)
-                    .ok_or(CudaError::InvalidInput("descriptor staging overflow"))?;
             let mut desc_staging =
                 crate::CudaHostPinned::<u8>::alloc_zeroed(Arc::clone(&context), staging_bytes)?;
 
-            let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_atoms)?;
-            let joints_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_torsions.max(1))?;
-            let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_moving.max(1))?;
-            let pairs_buf = crate::CudaBuffer::alloc(Arc::clone(&context), cap_pairs.max(1))?;
+            let [atoms, joints, moving, pairs] = layout.device_descriptor_counts();
+            let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), atoms)?;
+            let joints_buf = crate::CudaBuffer::alloc(Arc::clone(&context), joints)?;
+            let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), moving)?;
+            let pairs_buf = crate::CudaBuffer::alloc(Arc::clone(&context), pairs)?;
             let weights_buf = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
             let mc_config = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
             let ordered = match ordered_plan {
-                Some((elements, words, plan)) => Some((
+                Some(plan) => Some((
                     OrderedBuffers {
                         staged_only: storage == McStorage::StagedOpt00,
-                        pair_stage: crate::CudaBuffer::alloc(Arc::clone(&context), elements)?,
-                        torsion_plan: crate::CudaBuffer::alloc(Arc::clone(&context), words)?,
+                        pair_stage: crate::CudaBuffer::alloc(
+                            Arc::clone(&context),
+                            layout.pair_stage,
+                        )?,
+                        torsion_plan: crate::CudaBuffer::alloc(
+                            Arc::clone(&context),
+                            layout.plan_words,
+                        )?,
                     },
                     plan,
                 )),
@@ -1390,27 +1568,45 @@ impl GpuMcWorkspace {
                     chain_states: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     cur_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     cur_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                    cur_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                    cur_torsions: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.pose_torsions,
+                    )?,
                     best_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     best_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                    best_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                    best_torsions: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.pose_torsions,
+                    )?,
                     trial_in_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     trial_in_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     trial_in_torsions: crate::CudaBuffer::alloc(
                         Arc::clone(&context),
-                        tor_work.max(1),
+                        layout.pose_torsions,
                     )?,
                     trial_out_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     trial_out_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                     trial_out_torsions: crate::CudaBuffer::alloc(
                         Arc::clone(&context),
-                        tor_work.max(1),
+                        layout.pose_torsions,
                     )?,
                     trial_out_summary: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                    work_coords: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
-                    work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
-                    work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
-                    work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
+                    work_coords: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.atom_scratch,
+                    )?,
+                    work_atom_grads: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.atom_scratch,
+                    )?,
+                    work_vecs: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.optimizer_vectors,
+                    )?,
+                    work_hessian: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        layout.optimizer_aux,
+                    )?,
                     ordered,
                     pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
                     pinned_states: crate::CudaHostPinned::alloc_zeroed(
@@ -1427,7 +1623,7 @@ impl GpuMcWorkspace {
                     )?,
                     pinned_cur_tor: crate::CudaHostPinned::alloc_zeroed(
                         Arc::clone(&context),
-                        tor_work.max(1),
+                        layout.pose_torsions,
                     )?,
                     pinned_best_t: crate::CudaHostPinned::alloc_zeroed(
                         Arc::clone(&context),
@@ -1439,7 +1635,7 @@ impl GpuMcWorkspace {
                     )?,
                     pinned_best_tor: crate::CudaHostPinned::alloc_zeroed(
                         Arc::clone(&context),
-                        tor_work.max(1),
+                        layout.pose_torsions,
                     )?,
                     desc_staging,
                 }),
@@ -1451,7 +1647,7 @@ impl GpuMcWorkspace {
                 num_pairs: ligand.intra_pairs.len() as u32,
                 total_moving,
                 max_chains,
-                ligand_capacity: [cap_atoms, cap_torsions, cap_moving, cap_pairs],
+                ligand_capacity: capacity,
                 active_chains: 0,
                 desc_upload_pending: true,
                 init_upload_pending: false,
@@ -3271,6 +3467,125 @@ mod tests {
             GpuMcWorkspace::estimate_staged_opt00_bytes(usize::MAX, 64, 0, 0, 0),
             None
         );
+    }
+
+    #[test]
+    fn workspace_memory_sums_match_device_estimates_and_pinned_requests() {
+        use GpuMcWorkspace as W;
+        for (chains, capacity) in [
+            (1, [1, 0, 0, 0]),
+            (7, [64, 0, 0, 0]),
+            (7, [64, 8, 42, 96]),
+            (7, [65, 8, 42, 96]),
+            (1024, [30, 6, 60, 128]),
+            (4, [32, 12, 128, 256]),
+        ] {
+            let [a, t, m, p] = capacity;
+            for (memory, estimate) in [
+                (
+                    W::estimate_workspace_memory(chains, capacity),
+                    W::estimate_workspace_device_bytes(chains, a, t, m, p),
+                ),
+                (
+                    W::estimate_ordered_workspace_memory(chains, capacity),
+                    W::estimate_ordered_workspace_device_bytes(chains, a, t, m, p),
+                ),
+                (
+                    W::estimate_staged_opt00_memory(chains, capacity),
+                    W::estimate_staged_opt00_bytes(chains, a, t, m, p),
+                ),
+            ] {
+                let memory = memory.unwrap();
+                let d = memory.device;
+                let h = memory.pinned_host;
+                assert_eq!(
+                    d.total_bytes,
+                    d.descriptors
+                        + d.config
+                        + d.chain_states
+                        + d.poses
+                        + d.trials
+                        + d.atom_scratch
+                        + d.optimizer_vectors
+                        + d.optimizer_aux
+                        + d.pair_stage
+                        + d.torsion_plan
+                );
+                assert_eq!(Some(d.total_bytes as u64), estimate);
+                assert_eq!(
+                    h.total_bytes,
+                    h.descriptor_staging + h.config + h.chain_states + h.poses
+                );
+                // Independent ABI sizes. The packed upload omits empty
+                // descriptor arrays, but the two pinned torsion buffers
+                // each reserve one float even for a rigid ligand.
+                assert_eq!(
+                    h.descriptor_staging,
+                    32 * a + 16 * t + 4 * m + 8 * p + 24 + d.torsion_plan
+                );
+                assert_eq!(h.config, 124);
+                assert_eq!(h.chain_states, 120 * chains);
+                assert_eq!(h.poses, 64 * chains + 8 * (chains * t).max(1));
+                assert_eq!(d.trials, h.poses + 40 * chains);
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_memory_counts_placeholders_and_bucket_scratch() {
+        use GpuMcWorkspace as W;
+        let rigid = W::estimate_ordered_workspace_memory(1, [1, 0, 0, 0]).unwrap();
+        assert_eq!(rigid.device.descriptors, 84);
+        assert_eq!(rigid.device.pair_stage, 4);
+        assert_eq!(rigid.device.torsion_plan, 4);
+        assert_eq!(rigid.device.total_bytes, 1136);
+        assert_eq!(rigid.pinned_host.total_bytes, 376);
+
+        let bucket = [64, 8, 42, 96];
+        let general = W::estimate_ordered_workspace_memory(7, bucket).unwrap();
+        assert_eq!(general.device.atom_scratch, 14_336);
+        assert_eq!(general.device.optimizer_vectors, 3136);
+        assert_eq!(general.device.optimizer_aux, 5880);
+        assert_eq!(general.device.pair_stage, 8064);
+        assert_eq!(general.device.torsion_plan, 372);
+        assert_eq!(general.device.total_bytes, 37_960);
+        assert_eq!(general.pinned_host.total_bytes, 5368);
+        let staged = W::estimate_staged_opt00_memory(7, bucket).unwrap();
+        assert_eq!(staged.device.atom_scratch, 32);
+        assert_eq!(staged.device.total_bytes, 23_656);
+        assert_eq!(staged.pinned_host, general.pinned_host);
+        let large = [65, 8, 42, 96];
+        assert_eq!(
+            W::estimate_staged_opt00_memory(7, large),
+            W::estimate_ordered_workspace_memory(7, large)
+        );
+        let dense = W::estimate_workspace_memory(4, [32, 12, 128, 256]).unwrap();
+        assert_eq!(dense.device.optimizer_aux, 5184);
+        assert_eq!(dense.device.total_bytes, 17_428);
+        assert_eq!(dense.pinned_host.total_bytes, 5044);
+    }
+
+    #[test]
+    fn workspace_memory_rejects_invalid_spans_and_overflow() {
+        use GpuMcWorkspace as W;
+        for estimate in [
+            W::estimate_workspace_memory,
+            W::estimate_ordered_workspace_memory,
+            W::estimate_staged_opt00_memory,
+        ] {
+            assert!(estimate(0, [1, 0, 0, 0]).is_none());
+            assert!(estimate(1, [0, 0, 0, 0]).is_none());
+            assert!(estimate(usize::MAX, [1, 0, 0, 0]).is_none());
+            assert!(estimate(u32::MAX as usize / 64 + 1, [64, 0, 0, 0]).is_none());
+            assert!(estimate(1, [1, usize::MAX, 0, 0]).is_none());
+            assert!(estimate(1, [1, 0, usize::MAX, 0]).is_none());
+            assert!(estimate(1, [1, 0, 0, usize::MAX / 8]).is_none());
+        }
+        // The packed pinned upload must fit a single host slice even
+        // when the device total still fits in usize.
+        let pairs = isize::MAX as usize / 8;
+        assert!(W::estimate_workspace_device_bytes(1, 1, 0, 0, pairs).is_some());
+        assert!(W::estimate_workspace_memory(1, [1, 0, 0, pairs]).is_none());
     }
 
     #[test]
