@@ -189,6 +189,21 @@ prevents mixing the two modes. The flag is absent by default. Run
 assigned GPU before any performance comparison. Neither device parity nor
 throughput is established by the host-side tests.
 
+**Allocation replay (2026-12-31, host model only).** For each of 100,000
+checked packed rows, construct the 3PTB Vina descriptor, validate it, and
+query both layouts at 1,024 chains. Exact-size mean device requests were
+5,498,066 → 4,554,840 B (−17.16%); current bucket means were 8,154,307 →
+6,801,655 B (−16.59%). Pinned requests were unchanged between modes. The
+bucketed pair stage alone averaged 4,779,430 B. Finer buckets (torsions by
+4 and pairs by 128) would lower the staged fresh mean to 5,539,688 B but
+increase distinct shapes from 18 to 66. In a separate FIFO sensitivity model
+(24 active, 32 slots, compatible grids, no byte pressure, no deferred drops
+counted in peak), fine vs current staged buckets caused 53 vs 43 fresh
+requests, with mean bound payload 9,371,764 vs 9,310,599 B. At 32 active,
+misses rose from 200 to 881. Do not adopt finer buckets based on fresh size
+alone. These are model counts, not observed cache hits, peak VRAM or speed.
+Local evidence: `data/local/six-e976c1c0/{allocation-roster1,retention.py}`.
+
 The archived 100k packed roster (`27b0fb93…` library manifest) has
 70,998 ligands with 1–32 atoms, 29,002 with 33–64 and none above 64
 (maximum 60). Both per-row payload digests and manifest vs PDBQT atom counts
@@ -261,7 +276,11 @@ capacity for a future ligand. If the fresh constructor reports only
 exact allocation, drop retired and idle allocations, then retry once at
 exact ligand size. Do not touch active slots, chain count, steps, RNG or
 precision. This occurs before initialization. If allocation still fails,
-retain the existing active-prefix deferral or explicit single-task failure.
+defer only if another workspace is active; otherwise report a single-task
+failure. Keep the original executing ticket, grid and output credit. Block
+new dispatch and grid prefill until a slot retires and the deferred ticket
+is retried. A completed chunk on a still-active slot does not trigger a
+retry. Each further deferral requires a strictly smaller active count.
 `batches.workspace_oom_exact_retries` is emitted when nonzero and is separate
 from splits and task attempts. Fresh profile counters include both calls.
 CPU injected-constructor checks exercise retry, repeat failure, no savings

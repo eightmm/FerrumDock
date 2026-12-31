@@ -3174,6 +3174,30 @@ fn resident_wide_replay_identity() {
 }
 
 #[test]
+fn continuous_oom_holds_new_dispatch_until_deferred_ticket_is_settled() {
+    assert!(can_dispatch_resident(2, false, 8));
+    let mut deferred = Some((2, String::from("ticket-17")));
+    for active in [2, 1, 0] {
+        assert!(!can_dispatch_resident(active, deferred.is_some(), 8));
+    }
+    // More chunks on the same active slots cannot relieve allocation pressure.
+    for _ in 0..4 {
+        assert_eq!(take_oom_retry(&mut deferred, 2), None);
+    }
+    let ticket = take_oom_retry(&mut deferred, 1).unwrap();
+    assert_eq!(ticket, "ticket-17");
+    deferred = Some((1, ticket));
+    assert_eq!(take_oom_retry(&mut deferred, 1), None);
+    assert_eq!(
+        take_oom_retry(&mut deferred, 0).as_deref(),
+        Some("ticket-17")
+    );
+    assert_eq!(take_oom_retry(&mut deferred, 0), None);
+    assert!(can_dispatch_resident(1, deferred.is_some(), 8));
+    assert!(!can_dispatch_resident(8, false, 8));
+}
+
+#[test]
 fn staged_opt00_workspace_has_distinct_replay_identity_and_header_only_when_enabled() {
     let mut keys = std::collections::HashSet::new();
     let base_ordered = [

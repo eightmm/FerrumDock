@@ -1911,20 +1911,18 @@ fn live_gpu_screen_staged_opt00_workspace_matches_ordered_parity() {
         "--grid-cache-entries",
         "4",
     ];
-    screen_ok(
-        &input,
-        &ordered,
-        &[&common, &budget("9", "5", "64", "5", "0.5")],
-    );
-    screen_ok(
-        &input,
-        &staged,
-        &[
-            &common,
-            &["--staged-opt00-workspace"],
-            &budget("9", "5", "64", "5", "0.5"),
-        ],
-    );
+    for (out, extra) in [
+        (&ordered, &[][..]),
+        (&staged, &["--staged-opt00-workspace"][..]),
+    ] {
+        let flags = [&common[..], extra, &budget("9", "5", "64", "5", "0.5")].concat();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+            .env("FD_CUDA_MC_WARPS_PER_BLOCK", "4")
+            .args(screen_args(&input, out, &flags))
+            .output()
+            .unwrap();
+        assert_success(&output);
+    }
     let ordered_batch = batch_manifest(&ordered);
     assert!(!ordered_batch.contains("staged_opt00_workspace"));
     let staged_batch = batch_manifest(&staged);

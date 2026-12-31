@@ -3017,6 +3017,20 @@ impl SearchSink<'_> {
     }
 }
 
+fn can_dispatch_resident(active: usize, deferred: bool, limit: usize) -> bool {
+    !deferred && active < limit
+}
+
+// A completed chunk need not release a workspace. Only retry after a slot
+// retires, preserving the original executing ticket, grid and output credit.
+fn take_oom_retry<T>(deferred: &mut Option<(usize, T)>, active: usize) -> Option<T> {
+    if active < deferred.as_ref()?.0 {
+        deferred.take().map(|(_, ticket)| ticket)
+    } else {
+        None
+    }
+}
+
 fn wait_for_resident_chunk(
     has_pending: bool,
     at_capacity: bool,
@@ -3145,7 +3159,7 @@ fn drive_loop(
         cache: Cache,
     }
     let mut continuous_tickets: BTreeMap<usize, ActiveContinuousTicket> = BTreeMap::new();
-    let mut deferred_launch: VecDeque<ActiveContinuousTicket> = VecDeque::new();
+    let mut deferred_launch: Option<(usize, ActiveContinuousTicket)> = None;
     let mut completed_observe: Vec<CompletedContinuous> = Vec::new();
     // Declared before `overlap` so `overlap` stops first, then `continuous`
     // drains every active CUDA stream before `continuous_tickets`, `grids` and
@@ -3535,7 +3549,7 @@ fn drive_loop(
             let try_admit = |item: ActiveContinuousTicket,
                              cont: &mut crate::dock::ContinuousResident,
                              continuous_tickets: &mut BTreeMap<usize, ActiveContinuousTicket>,
-                             deferred_launch: &mut VecDeque<ActiveContinuousTicket>,
+                             deferred_launch: &mut Option<(usize, ActiveContinuousTicket)>,
                              completed_observe: &mut Vec<CompletedContinuous>,
                              live: &mut BTreeMap<usize, Live>,
                              pipeline: &mut StreamingPipeline,
@@ -3577,7 +3591,8 @@ fn drive_loop(
                     crate::dock::ContinuousAdmit::DeferredOom => {
                         stats.workspace_oom_splits +=
                             std::mem::take(&mut resident_pool.workspace_oom_splits);
-                        deferred_launch.push_back(item);
+                        debug_assert!(deferred_launch.is_none() && cont.active_len() > 0);
+                        *deferred_launch = Some((cont.active_len(), item));
                     }
                     crate::dock::ContinuousAdmit::Failed(failure) => {
                         continuous_tickets.insert(index, item);
@@ -3598,12 +3613,8 @@ fn drive_loop(
                 Ok(())
             };
 
-            // Retry any OOM-deferred launches before admitting new tickets.
-            while cont.active_len() < max_active_slots {
-                let Some(item) = deferred_launch.pop_front() else {
-                    break;
-                };
-                let before = deferred_launch.len();
+            // No new dispatch while a ticket waits for memory.
+            if let Some(item) = take_oom_retry(&mut deferred_launch, cont.active_len()) {
                 try_admit(
                     item,
                     cont,
@@ -3617,13 +3628,14 @@ fn drive_loop(
                     &mut resident_pool,
                 )?;
                 progress = true;
-                if deferred_launch.len() > before {
-                    break;
-                }
             }
 
             // Dispatch any ready 1-task tickets and launch Round 0 immediately.
-            while cont.active_len() + deferred_launch.len() < max_active_slots {
+            while can_dispatch_resident(
+                cont.active_len(),
+                deferred_launch.is_some(),
+                max_active_slots,
+            ) {
                 let Some(ticket) = pipeline
                     .dispatch(now)
                     .map_err(|e| pipe_err("dispatch", e))?
@@ -3665,7 +3677,7 @@ fn drive_loop(
             }
 
             let no_more_refill =
-                pending.is_empty() && deferred.is_none() && deferred_launch.is_empty();
+                pending.is_empty() && deferred.is_none() && deferred_launch.is_none();
             // Non-blocking advance of any chunks already finished on the GPU.
             let done_ready = cont.poll_ready(
                 |idx| &live[&idx].prepared,
@@ -3725,7 +3737,7 @@ fn drive_loop(
                 cont.has_pending(),
                 cont.active_len() >= max_active_slots,
                 can_admit_more,
-                !deferred_launch.is_empty(),
+                deferred_launch.is_some(),
                 progress,
             );
             if need_wait {
@@ -4175,7 +4187,9 @@ fn drive_loop(
             1
         };
         let mut loads_started = 0usize;
-        while loads_started < load_limit {
+        // The deferred ticket already owns its grid. Do not allocate a new
+        // grid ahead of the pending workspace retry, even for the first load.
+        while deferred_launch.is_none() && loads_started < load_limit {
             let head = live
                 .iter()
                 .find(|(_, l)| !grids.contains_key(&l.key) && !grid_errors.contains_key(&l.key))
@@ -4275,7 +4289,7 @@ fn drive_loop(
             && writer.len() == 0
             && continuous.as_ref().is_none_or(|c| c.is_empty())
             && completed_observe.is_empty()
-            && deferred_launch.is_empty()
+            && deferred_launch.is_none()
         {
             break;
         }
@@ -4296,7 +4310,7 @@ fn drive_loop(
                     cont.drain_all();
                 }
                 if !continuous_tickets.is_empty()
-                    || !deferred_launch.is_empty()
+                    || deferred_launch.is_some()
                     || !completed_observe.is_empty()
                 {
                     // cancel() cannot settle Executing tickets. Keep durable
