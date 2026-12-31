@@ -67,7 +67,13 @@ fn workspace_profile_merges_attempts_but_not_overlapping_owner_peaks() {
         rebind_failures: 1,
         idle_discards: 2,
         peak_idle_bytes: 60,
+        peak_retired_count: 3,
+        peak_retired_bytes: 90,
+        retired_flushes: 2,
     });
+    assert_eq!(profile.peak_retired_count, 3);
+    assert_eq!(profile.peak_retired_bytes, 90);
+    assert_eq!(profile.retired_flushes, 2);
     assert_eq!((profile.fresh_attempts, profile.fresh_failures), (3, 1));
     assert_eq!((profile.rebind_attempts, profile.rebind_failures), (4, 1));
     assert_eq!((profile.idle_discards, profile.peak_idle_bytes), (2, 80));
@@ -77,6 +83,30 @@ fn workspace_profile_merges_attempts_but_not_overlapping_owner_peaks() {
     };
     pool.clear_idle("empty");
     assert!(pool.stages.is_empty());
+}
+
+#[test]
+fn retired_workspaces_are_count_bounded_even_under_a_roomy_byte_budget() {
+    for limit in [1, 2, 4, 16, 32] {
+        let mut pool = ResidentPool {
+            profile: true,
+            ..Default::default()
+        };
+        let mut pending = Vec::new();
+        let token = std::rc::Rc::new(());
+        for i in 1..=1000 {
+            retire_workspace(&mut pending, &mut pool, limit, 5_000_000, token.clone());
+            assert_eq!(pending.len(), i % limit);
+            assert_eq!(std::rc::Rc::strong_count(&token), 1 + pending.len());
+        }
+        flush_retired(&mut pending, &mut pool);
+        flush_retired(&mut pending, &mut pool);
+        assert_eq!(std::rc::Rc::strong_count(&token), 1);
+        let p = pool.workspace_profile;
+        assert_eq!(p.peak_retired_count, limit);
+        assert_eq!(p.peak_retired_bytes, 5_000_000 * limit as u64);
+        assert_eq!(p.retired_flushes, 1000usize.div_ceil(limit));
+    }
 }
 
 #[test]

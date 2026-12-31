@@ -3190,6 +3190,9 @@ pub(crate) struct WorkspaceProfile {
     pub(crate) rebind_failures: usize,
     pub(crate) idle_discards: usize,
     pub(crate) peak_idle_bytes: u64,
+    pub(crate) peak_retired_count: usize,
+    pub(crate) peak_retired_bytes: u64,
+    pub(crate) retired_flushes: usize,
 }
 
 impl WorkspaceProfile {
@@ -3200,6 +3203,9 @@ impl WorkspaceProfile {
         self.rebind_failures += other.rebind_failures;
         self.idle_discards += other.idle_discards;
         self.peak_idle_bytes = self.peak_idle_bytes.max(other.peak_idle_bytes);
+        self.peak_retired_count = self.peak_retired_count.max(other.peak_retired_count);
+        self.peak_retired_bytes = self.peak_retired_bytes.max(other.peak_retired_bytes);
+        self.retired_flushes += other.retired_flushes;
     }
 }
 
@@ -6241,6 +6247,37 @@ fn poll_pending_slots(
     ready
 }
 
+fn flush_retired<W>(pending: &mut Vec<(u64, W)>, pool: &mut ResidentPool) {
+    if pending.is_empty() {
+        return;
+    }
+    if pool.profile {
+        let p = &mut pool.workspace_profile;
+        p.retired_flushes += 1;
+        p.peak_retired_count = p.peak_retired_count.max(pending.len());
+        let bytes = pending
+            .iter()
+            .fold(0u64, |sum, (b, _)| sum.saturating_add(*b));
+        p.peak_retired_bytes = p.peak_retired_bytes.max(bytes);
+    }
+    let start = pool.mark();
+    pending.clear();
+    pool.record("resident_ws_drop", start);
+}
+
+fn retire_workspace<W>(
+    pending: &mut Vec<(u64, W)>,
+    pool: &mut ResidentPool,
+    max_slots: usize,
+    bytes: u64,
+    workspace: W,
+) {
+    pending.push((bytes, workspace));
+    if pending.len() >= max_slots {
+        flush_retired(pending, pool);
+    }
+}
+
 impl ContinuousResident {
     pub(crate) fn new(max_slots: usize) -> Self {
         Self {
@@ -6272,12 +6309,17 @@ impl ContinuousResident {
     }
 
     pub(crate) fn flush_pending_drop(&mut self, pool: &mut ResidentPool) {
-        if self.pending_drop.is_empty() {
-            return;
-        }
-        let t0 = pool.mark();
-        self.pending_drop.clear();
-        pool.record("resident_ws_drop", t0);
+        flush_retired(&mut self.pending_drop, pool);
+    }
+
+    fn retire(&mut self, pool: &mut ResidentPool, bytes: u64, workspace: GpuMcWorkspace) {
+        retire_workspace(
+            &mut self.pending_drop,
+            pool,
+            self.max_slots,
+            bytes,
+            workspace,
+        );
     }
 
     fn allocate_fresh<W>(
@@ -6344,7 +6386,7 @@ impl ContinuousResident {
                 .max_by_key(|(_, entry)| entry.bytes)
             {
                 let evicted = pool.idle.swap_remove(pos);
-                self.pending_drop.push((evicted.bytes, evicted.workspace));
+                self.retire(pool, evicted.bytes, evicted.workspace);
                 idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                 if pool.profile {
                     pool.workspace_profile.idle_discards += 1;
@@ -6376,7 +6418,7 @@ impl ContinuousResident {
         total_ws_budget_bytes: u64,
     ) {
         if !pool.enabled {
-            self.pending_drop.push((bytes, ws));
+            self.retire(pool, bytes, ws);
             let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
             let active = self.active_ws_bytes();
             if self.slots.is_empty()
@@ -6399,9 +6441,8 @@ impl ContinuousResident {
                 .max_by_key(|(_, entry)| entry.bytes)
             {
                 let evicted = pool.idle.swap_remove(pos);
-                // Defer `cuMemFree_v2` / `cuMemFreeHost` off the active stream path
-                // so evicting a workspace never stalls running GPU streams.
-                self.pending_drop.push((evicted.bytes, evicted.workspace));
+                // Amortize frees without retaining an unbounded number of streams.
+                self.retire(pool, evicted.bytes, evicted.workspace);
                 idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                 if pool.profile {
                     pool.workspace_profile.idle_discards += 1;
@@ -6422,7 +6463,7 @@ impl ContinuousResident {
             {
                 if bytes >= smallest {
                     let evicted = pool.idle.swap_remove(pos);
-                    self.pending_drop.push((evicted.bytes, evicted.workspace));
+                    self.retire(pool, evicted.bytes, evicted.workspace);
                     idle_bytes = idle_bytes.saturating_sub(evicted.bytes);
                     if pool.profile {
                         pool.workspace_profile.idle_discards += 1;
@@ -6444,7 +6485,7 @@ impl ContinuousResident {
                     pool.workspace_profile.peak_idle_bytes.max(retained);
             }
         } else {
-            self.pending_drop.push((bytes, ws));
+            self.retire(pool, bytes, ws);
             if pool.profile {
                 pool.workspace_profile.idle_discards += 1;
             }

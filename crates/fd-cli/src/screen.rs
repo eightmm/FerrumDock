@@ -5380,9 +5380,10 @@ fn write_batch_json(
         if wp.fresh_attempts > 0 || wp.rebind_attempts > 0 {
             let _ = writeln!(out, concat!(
                 "  \"resident_workspace_profile\": {{\"fresh_attempts\": {}, \"fresh_failures\": {}, ",
-                "\"rebind_attempts\": {}, \"rebind_failures\": {}, \"idle_discards\": {}, \"peak_idle_estimated_bytes\": {}}},"),
+                "\"rebind_attempts\": {}, \"rebind_failures\": {}, \"idle_discards\": {}, \"peak_idle_estimated_bytes\": {}, ",
+                "\"peak_retired_count\": {}, \"peak_retired_estimated_bytes\": {}, \"retired_flushes\": {}}},"),
                 wp.fresh_attempts, wp.fresh_failures, wp.rebind_attempts, wp.rebind_failures,
-                wp.idle_discards, wp.peak_idle_bytes);
+                wp.idle_discards, wp.peak_idle_bytes, wp.peak_retired_count, wp.peak_retired_bytes, wp.retired_flushes);
         }
         write_wave_history(out, &s.waves);
         out.json_field(2, "scheduler_drain_samples", s.drain_samples);
