@@ -44,6 +44,28 @@ All included. Shared device, 49,610 MiB already in use; lease-wide temperature
 profiles lacked that event. Report its paired result as null with missing
 counts, never as a zero or by excluding those runs.
 
+### Earlier refill while awaiting durable observe (experimental)
+
+`refill-live2`, `ea84dd7d` vs a dirty scheduler overlay, same ordered DB
+workload and workspace reuse. A completed search can still hold a pipeline
+slot, grid and host credit while waiting for a grouped observe. B admits
+replacement work into unused staging slots in that interval; no early credit
+release. Peak pending chunks stayed 16 at depth 16 and 24 at depth 8.
+All 24 DBs matched reference per-task effort, stored poses and artifacts.
+Separate cohorts, no dedicated warmup, ABBA pilot then ABBABAAB at 1k:
+
+| Tasks | Depth | A → B tasks/s | Paired change | Wins |
+|---:|---:|---:|---:|---:|
+| 64 | 16 | 25.68 → 27.03 | +5.28% | 2/2 |
+| 64 | 8 | 27.92 → 27.63 | −1.07% | 0/2 |
+| 1,000 | 16 | 40.06 → 45.76 | +13.38% | 4/4 |
+| 1,000 | 8 | 45.82 → 46.16 | +0.78% | 4/4 |
+
+Do **not** add the depth and refill gains. The measured overlay did not
+reserve a verification credit against writer backlog. A separate cap for
+extra admissions accounting for queued writes passed 17,522,688 host
+arithmetic cases, not live qualification. No runtime promotion.
+
 ## Exact axis reuse in candidate geometry: test only (2026-12-31)
 
 The FP64 tree transform can reuse the reference origin and normalized axis
