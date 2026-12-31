@@ -59,6 +59,25 @@ and 9,961,689 failed local solves. Same shortfalls, not complete chain effort.
 The first 1,000 tasks overlap the depth pilot. No 100k inference. A subsequent
 8/4/2 depth sweep missed its start cutoff and did not launch.
 
+On 2027-01-01 the separate `depth248-jan1` pilot ran on the same clean
+`83914918` build. The 1k ABCCBA sequence gave 30.24, 32.81, 42.13,
+45.84, 46.39 and 42.20 tasks/s at depths 8/4/2/2/4/8, respectively.
+Peak pending was 24/28/30, not 32. All 18 DBs (32-task warmups, 64-task
+ABC and 1k runs) replayed against source, independent reader and per-task
+signatures. Each 1k run had 2,044,349,731 evaluations and 3,000 stored
+poses. Two observations per depth and the large control drift cannot
+establish an improvement; these are screening rates, not latencies.
+
+`jan84-live1` subsequently isolated depth 8 → 4 with five crossover blocks
+and ten adjacent pairs. Median 1k throughput 44.71 → 45.68 tasks/s
+(22.37 → 21.89 ms/task equivalent); median paired +1.60%, descriptive
+whole-block bootstrap 95% [+1.23%, +5.11%], 9/10 wins. Retained the
++19.62% outlier and −0.83% loss. Sampled process VRAM medians 982 →
+1,023 MiB, RSS 219.24 → 224.31 MiB. Peak pending varied 23–24 vs 26–28.
+All 44 DBs including pilot and warmups (20,832 rows) replayed against
+source and matched the same stored outputs and actual evaluation counts.
+No extrapolation to 100k or change to defaults.
+
 ### Earlier refill while awaiting durable observe (experimental)
 
 `refill-live2`, `ea84dd7d` vs a dirty scheduler overlay, same ordered DB
@@ -80,6 +99,18 @@ Do **not** add the depth and refill gains. The measured overlay did not
 reserve a verification credit against writer backlog. A separate cap for
 extra admissions accounting for queued writes passed 17,522,688 host
 arithmetic cases, not live qualification. No runtime promotion.
+
+The hidden `--refill-before-observe` experiment implements the writer-aware
+cap, not the overlay above. It requires ordered non-staged OPT00 Vina
+resident MC, workspace reuse, fixed slots, resume DB and packed overlap.
+For wave width `W = max_inflight - verify_overlap`, require depth ≥2 and
+`2 ≤ W < resident_streams`. At both admission and wait decisions, permit
+at most `min(settled, slots - W, depth - 1 - queued_writes)` extra live
+items (saturate at zero). The original permit/credit check remains in force;
+a settled ticket retains its leases until observe and its output credit
+through commit. The active GPU limit is unchanged. The opt-in has its own
+journal identity; do not use existing single-switch scale receipts to
+qualify it.
 
 ## Exact axis reuse in candidate geometry: test only (2026-12-31)
 

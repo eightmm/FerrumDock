@@ -393,6 +393,71 @@ fn overlap_interleaved_recovery_matches_inline_and_preserves_credits() {
 }
 
 #[test]
+fn refill_before_observe_respects_writer_and_slot_limits() {
+    assert_eq!(refill_window(16, 32, 32, 7, 0), 23);
+    assert_eq!(refill_window(24, 32, 32, 7, 0), 31);
+    assert_eq!(refill_window(24, 32, 32, 7, 4), 27);
+    assert_eq!(refill_window(24, 32, 32, 7, 8), 24);
+    assert_eq!(refill_window(24, 26, 32, 7, 0), 26);
+    assert_eq!(refill_window(24, 16, 32, 7, 0), 24);
+    assert_eq!(refill_window(24, 32, 32, 0, 0), 24);
+}
+
+#[test]
+fn refill_before_observe_is_opt_in_and_changes_replay_identity() {
+    let f = fixture("fd-overlap-refill");
+    let base = [
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--optimizer",
+        "opt00",
+        "--ordered-pair-gradients",
+        "--reuse-workspaces",
+        "--result-db",
+        "--verify-overlap",
+        "2",
+    ];
+    let flag = "--refill-before-observe";
+    let enabled = [&base[..], &[flag]].concat();
+    let digest = |args: &[&str]| {
+        let cfg = parse_args(&f.args("out", args)).unwrap();
+        assert_eq!(cfg.refill_before_observe, args.contains(&flag));
+        let text = fs::read_to_string(&cfg.manifest).unwrap();
+        let mut tasks = parse_manifest(&text, &f.scratch.0, &cfg).unwrap();
+        screen_journal::plan(&cfg, &mut tasks).unwrap().digest
+    };
+    assert_ne!(digest(&base), digest(&enabled));
+    for extra in [
+        flag,
+        "--dynamic-slots",
+        "--staged-opt00-workspace",
+        "--ragged-mc",
+    ] {
+        assert!(parse_args(&f.args("out", &[&enabled[..], &[extra]].concat())).is_err());
+    }
+    for missing in [
+        "--result-db",
+        "--reuse-workspaces",
+        "--ordered-pair-gradients",
+    ] {
+        let args: Vec<_> = enabled.iter().copied().filter(|x| *x != missing).collect();
+        assert!(parse_args(&f.args("out", &args)).is_err());
+    }
+    let mut no_spare = f.args("out", &enabled);
+    let inflight = no_spare.iter().position(|s| s == "--max-inflight").unwrap();
+    no_spare[inflight + 1] = "18".into(); // depth 2, default 16 streams
+    let err = parse_args(&no_spare).err().unwrap();
+    assert!(err.1.contains("minus verify-overlap"), "{err:?}");
+    let mut shallow = enabled;
+    shallow[base.len() - 1] = "1";
+    assert!(parse_args(&f.args("out", &shallow)).is_err());
+    shallow[base.len() - 1] = "3";
+    let err = parse_args(&f.args("out", &shallow)).err().unwrap();
+    assert!(err.1.contains("minus verify-overlap"), "{err:?}");
+}
+
+#[test]
 fn overlap_has_its_own_replay_identity() {
     let f = fixture("fd-overlap-identity");
     let digests = [

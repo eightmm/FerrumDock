@@ -241,6 +241,7 @@ struct ScreenArgs {
     resident_mc: bool,
     ragged_mc: bool,
     reuse_workspaces: bool,
+    refill_before_observe: bool,
     dynamic_slots: bool,
     resident_streams: Option<usize>,
     trial: crate::dock::ResidentTrial,
@@ -421,6 +422,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let mut explicit_resident_mc = false;
     let mut ragged_mc = false;
     let mut reuse_workspaces = false;
+    let mut refill_before_observe = false;
     let mut dynamic_slots = false;
     let mut ordered_pairs = false;
     let mut staged_opt00_workspace = false;
@@ -439,6 +441,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             || (key == "--resident-mc" && resident_mc)
             || (key == "--ragged-mc" && ragged_mc)
             || (key == "--reuse-workspaces" && reuse_workspaces)
+            || (key == "--refill-before-observe" && refill_before_observe)
             || (key == "--dynamic-slots" && dynamic_slots)
             || (key == "--ordered-pair-gradients" && ordered_pairs)
             || (key == "--staged-opt00-workspace" && staged_opt00_workspace)
@@ -468,6 +471,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             staged_opt00_workspace = true;
         } else if key == "--dynamic-slots" {
             dynamic_slots = true;
+        } else if key == "--refill-before-observe" {
+            refill_before_observe = true;
         } else if key == "--reuse-workspaces" {
             reuse_workspaces = true;
         } else if key == "--ragged-mc" {
@@ -1125,6 +1130,29 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             }
         })
         .transpose()?;
+    if refill_before_observe
+        && (!db_requested
+            || verify_overlap.is_none_or(|depth| depth < 2)
+            || !reuse_workspaces
+            || dynamic_slots
+            || !explicit_resident_mc
+            || !matches!(trial, ResidentTrial::Ordered)
+            || search_strategy != SearchStrategyKind::Mc
+            || optimizer != OptimizerVariant::Opt00Bfgs
+            || scoring != ScoringKind::Vina)
+    {
+        return Err(usage_err(
+            "--refill-before-observe requires --result-db, --verify-overlap >= 2, --reuse-workspaces and ordered Vina --resident-mc OPT00 without dynamic slots or staged workspace",
+        ));
+    }
+    if refill_before_observe {
+        let wave = max_inflight - verify_overlap.expect("validated overlap depth");
+        if wave < 2 || wave >= resident_streams.unwrap_or(crate::dock::DEFAULT_RESIDENT_STREAMS) {
+            return Err(usage_err(
+                "--refill-before-observe needs 2 <= max-inflight minus verify-overlap < resident-streams",
+            ));
+        }
+    }
     let overlap_receptor_limit = if let Some(raw) = values.get("--verify-overlap-receptors") {
         let n = parse_pos_usize(Some(raw), "--verify-overlap-receptors", 1)?;
         if verify_overlap.is_none() || !(2..=4).contains(&n) {
@@ -1165,6 +1193,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         resident_mc,
         ragged_mc,
         reuse_workspaces,
+        refill_before_observe,
         dynamic_slots,
         resident_streams,
         trial,
@@ -3048,6 +3077,15 @@ fn take_oom_retry<T>(deferred: &mut Option<(usize, T)>, active: usize) -> Option
     }
 }
 
+// A settled search still holds its pipeline slot, grid and output credit until
+// durable observe. Only the active CUDA slot is free. Extra admissions must fit
+// the staging slots and leave room for verification after writer backpressure.
+fn refill_window(wave: usize, slots: usize, limit: usize, settled: usize, writing: usize) -> usize {
+    let spare = slots.saturating_sub(wave);
+    let available = limit.saturating_sub(writing).saturating_sub(wave + 1);
+    wave + settled.min(spare).min(available)
+}
+
 fn wait_for_resident_chunk(
     has_pending: bool,
     at_capacity: bool,
@@ -3184,6 +3222,14 @@ fn drive_loop(
     let mut continuous =
         continuous_mode.then(|| crate::dock::ContinuousResident::new(max_active_slots));
     let db_wave = cfg.db_requested && cfg.journal.is_some();
+    let refill = cfg.refill_before_observe && continuous_mode && db_wave && overlap.is_some();
+    let admission_window = |settled, writing| {
+        if refill {
+            refill_window(wave_items, device_slots, cfg.max_inflight, settled, writing)
+        } else {
+            wave_items
+        }
+    };
     // Declared last so it drops first: any error return stops the worker before
     // the pipeline and workspaces are torn down.
     let mut overlap = overlap;
@@ -3199,7 +3245,9 @@ fn drive_loop(
             if let Some(overlap) = overlap.as_mut() {
                 // A permitted task already holds its credit.
                 let permitted = overlap.issued() > index;
-                if live.len() >= wave_items || !(permitted || credit) {
+                if live.len() >= admission_window(completed_observe.len(), writer.len())
+                    || !(permitted || credit)
+                {
                     break;
                 }
                 if !permitted {
@@ -3759,7 +3807,7 @@ fn drive_loop(
 
             let can_admit_more = !pending.is_empty()
                 && deferred.is_none()
-                && live.len() < wave_items
+                && live.len() < admission_window(completed_observe.len(), writer.len())
                 && (live.len() + writer.len() < cfg.max_inflight
                     || overlap
                         .as_ref()
@@ -5202,6 +5250,9 @@ fn write_batch_json(
     out.json_field(4, "resident_mc", cfg.resident_mc);
     out.json_field(4, "ragged_mc", cfg.ragged_mc);
     out.json_field(4, "reuse_workspaces", cfg.reuse_workspaces);
+    if cfg.refill_before_observe {
+        out.json_field(4, "refill_before_observe", true);
+    }
     out.json_field(4, "dynamic_slots", cfg.dynamic_slots);
     if cfg.backend == BackendKind::Cuda && cfg.resident_mc && !cfg.ragged_mc {
         out.json_field(

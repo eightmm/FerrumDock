@@ -334,6 +334,9 @@ fn request_header(
             );
         }
     }
+    if cfg.refill_before_observe {
+        key = key.u64("refill_before_observe", 1);
+    }
     if cfg.dynamic_slots || cfg.reuse_workspaces {
         key = key
             .u64("dynamic_slots", cfg.dynamic_slots.into())
