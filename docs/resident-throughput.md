@@ -228,6 +228,21 @@ but removed one WARPSYNC instruction; keep it separate pending a fence audit.
 Require same-device bitwise state, pose, rebind and effort checks and
 paired end-to-end timings before considering any kernel change.
 
+**K3a column storage (offline only).** The `column_all` probe keeps
+both host strides, uses the same three aliases, and addresses logical
+`H[i,j]` as `j*d+i` for both products and the update. Do not assume bitwise
+symmetry of H. Retain the original inner summation order and asymmetric
+operand order. The CPU layout model matched 21,504 synthetic cases, not
+CUDA trajectories. On sm_120 the combined entry used 128 registers, 528 B
+stack, 420/1184 B spill stores/loads; static LDL/STL 189/114, LDG/STG
+801/410, FFMA 1176 vs 1208. Column storage alone and with only `Hy` reuse
+both increased spill loads to 1288 B. The combined probe passed the same
+static resource comparison on sm_75/89/120. Local evidence:
+`data/local/six-e976c1c0/column-static1.csv`. Signed-zero digest tests
+and descriptor validation at dimensions 6–256 passed on the host. The
+changed FFMA count, previous negative small-dimension column results and
+missing live numerical and timing tests preclude promotion.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
