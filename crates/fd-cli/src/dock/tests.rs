@@ -1878,7 +1878,11 @@ fn screen_finish_omits_ensemble_poses_and_preserves_published_pose_artifacts() {
 }
 
 fn start_fixture(name: &str) -> PreparedDock {
-    let mut cfg = parse_dock_args(&base_args(&["--backend", "cpu"])).unwrap();
+    start_fixture_with_args(name, &["--backend", "cpu"])
+}
+
+fn start_fixture_with_args(name: &str, args: &[&str]) -> PreparedDock {
+    let mut cfg = parse_dock_args(&base_args(args)).unwrap();
     let path = |file: &str| {
         fixture(&format!("pdb_complexes/{name}/{file}"))
             .display()
@@ -1919,6 +1923,71 @@ fn polling_preserves_pending_storage_and_fifo_across_wraparound() {
     );
     assert_eq!(q, [2, 6]);
     assert_eq!(q.capacity(), capacity);
+}
+
+#[test]
+fn torsion_bank_keeps_random_rigid_starts_and_four_resident_attempts() {
+    let prepare = |sampler| {
+        start_fixture_with_args(
+            "1stp",
+            &[
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--exhaustiveness",
+                "6",
+                "--init-sampler",
+                sampler,
+            ],
+        )
+    };
+    let random = prepare("random");
+    let bank = prepare("torsion-bank");
+    let attempts =
+        |cfg: &SearchConfig| build_resident_chunk_options(cfg).unwrap().max_init_attempts;
+    let mut scratch = Vec::new();
+    for seed in [42, 43, 99] {
+        let plain = random.clone_for_seed(seed, format!("plain-{seed}"));
+        let seeded = bank.clone_for_seed(seed, format!("bank-{seed}"));
+        assert!(plain.search_cfg.initial_torsions.is_none());
+        let angles = seeded.search_cfg.initial_torsions.as_ref().unwrap();
+        for task in [&plain, &seeded] {
+            assert!(task.search_cfg.initial_poses.is_none());
+            assert_eq!(attempts(&task.search_cfg), 4);
+        }
+        let fresh = |task: &PreparedDock| {
+            generate_resident_starts::<false>(&task.search_cfg, &task.system, Vec::new()).unwrap()
+        };
+        let mut expected = fresh(&plain);
+        let actual = fresh(&seeded);
+        assert_eq!(expected.len(), 6);
+        assert_eq!(angles.len(), expected.len());
+        assert!(expected
+            .iter()
+            .zip(&actual)
+            .any(|(a, b)| a.torsions != b.torsions));
+        // Only the bank angles may change, never the rigid draw (including signed zeros).
+        for (pose, row) in expected.iter_mut().zip(angles) {
+            pose.torsions = row.iter().map(|&v| v as f32).collect();
+        }
+        scratch =
+            resident_chain_starts_reusing(&seeded.search_cfg, &seeded.system, scratch).unwrap();
+        for starts in [&actual, &scratch] {
+            assert_eq!(starts.len(), expected.len());
+            assert!(starts
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| same_pose_bits(a, b)));
+        }
+    }
+    let mut explicit = bank.search_cfg.clone();
+    explicit.max_init_retries_per_chain = 0;
+    explicit.initial_torsions = None;
+    explicit.initial_poses = Some(vec![
+        Pose::identity(bank.system.kinematics.joints().len());
+        explicit.num_chains
+    ]);
+    assert_eq!(attempts(&explicit), 1);
 }
 
 #[test]

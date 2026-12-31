@@ -38,6 +38,41 @@ a multi-hour soak or a default change. The 50/s target needs another
   4–7 torsions and 1.150 for 8–11. This descriptive normalization does not
   isolate ligand effects from stream contention or turn events into wall time.
 
+## Ordinary resident MC readback checks (2027-01-01)
+
+A terminal readback must be nonempty, with consistent initialization,
+best/feasibility flags, proposal index, solve classification, iteration
+charges and budget status. The CLI also checks the original task width,
+per-chain quota (including the remainder), and the proposal round reached
+by active chains. On an execution error an earlier validated chunk may
+represent a shorter prefix. It still contributes known evaluations, but
+unobserved launched work makes the total incomplete and proposals unknown.
+A malformed readback does not supply a trustworthy prefix: report zero
+known evaluations, incomplete accounting and unknown proposals.
+
+For ordinary fixed local caps only, let `J = min(iteration cap, evaluation
+cap − 1)` and `E` count eligible solves including initialization. Each
+fully funded truncation needs at least `J` trials. Allow for one possibly
+short final truncation if quota ran out. With `F` the remaining count,
+require at least `E + max(iterations, F × J)` evaluations. These are
+necessary checks, not a reconstruction of individual solve histories.
+Do not apply the fixed-cap bound to arbitrary device chunks or steric
+restarts with refreshed quotas. No new device counters or PTX changes.
+
+`integrated-charge-live1` on RTX PRO 6000 Blackwell Max-Q passed nine
+screen, two docking and one explicit cohort test. The seven-task early
+refill/recovery fixture passed three times (4 baseline observe groups,
+4/4/5 refill; peak host charge 299,854 vs 443,496 bytes). This checks
+readback and recovery, not a minimum refill rate. Separately, the offline
+1STP start test confirmed that replacing only the torsions preserved rigid
+draws at seeds 42, 43 and 99 and retained four initialization attempts.
+Explicit full poses have one attempt.
+
+A later mock-driver regression simulated `cuStreamSynchronize` error 700
+followed by successful `cuCtxSynchronize`. That fallback can retire leases,
+but no longer turns the failed stream wait into a successful recovery for
+workspace reuse. This is not a live driver error injection.
+
 ## Historical 100k effort reconciliation (2027-01-01)
 
 Replayed both `ce142677` four-receptor databases (`scale1-100000`, inline
@@ -191,6 +226,17 @@ First-iteration trials accounted for only 3.65% of all calls. These counters
 require a matching diagnostic host and PTX with extended scratch storage;
 never pair the instrumented kernel with a stock host. No timing inference.
 
+`stop-live1` repeated the per-task census with a matched 32-word diagnostic
+host/kernel. All counters, stored results and effort matched. Of 16,572,880
+local solves on 1k tasks, 15,574,130 (93.97%) exhausted exactly 128 evaluations,
+998,750 failed line search and none reached the iteration limit or converged.
+All truncated gradient norms were finite and above 10× the configured `1e-4`
+tolerance. Only 45 were at most 100× tolerance. Above 100,000× tolerance:
+1,305,819/4,082,766 (31.98%) truncated solves for ≥8 active torsions versus
+1,691,678/11,491,364 (14.72%) below eight. These are termination reasons,
+not evidence of a gradient bug, independent quality results or justification
+to change the tolerance or budget. The 64-task prefix is not an extra sample.
+
 `finite-live1` separately counted the `total > upper` branch with both
 values finite. All previous counters matched by task, as did stored output
 and effort. In this 1k sample **all 1,362,089,506** trial `None` results
@@ -199,6 +245,12 @@ accounted for 66.31% of all evaluations below eight active torsions and
 67.51% at eight or more. The branch follows the complete pair loop. This
 does not show that any of that work can be skipped safely, or that other
 inputs cannot fail earlier or later in the evaluator.
+
+`pre1-live1` tested a standalone early pair rejection probe on four fixtures.
+Kernel median 497.14 → 476.11 ms, paired −4.20% [−4.33, −4.17], 10/10
+faster. Snapshots, effort and edge checks passed, but the offline resource
+gate failed (including increased sm_120 evaluator spill loads). Not a screen
+speedup or approved PTX.
 
 `shadow-live1` computed a static pair-energy lower bound in a diagnostic
 build and checked it **after** evaluating every pair. For finite trial
@@ -231,6 +283,27 @@ records matched on actual effort, stored poses and artifact hashes. No
 dedicated warmup. This clears the 1k comparison for a larger experiment,
 not for promotion. Neither staged comparison is against the reuse-on
 100k control; do not add these gains or extrapolate its throughput.
+
+A different control, `reuse-rsc1`, used workspace reuse **on**, staged flag
+**off**, depth 8, ordered Warp4, 32 streams and 32 inflight. Stock versus
+isolated `radial1_both` with 32-task AB warmup and 64-task ABBA check:
+1k medians 45.45 → 47.84 tasks/s (22.00 → 20.90 ms/task equivalent),
+paired +6.22% [4.90, 7.22] across five crossover blocks, 10/10 positive.
+All 20,320 measured, check and warmup rows matched the corresponding
+reference signatures; 2,044,349,731 evaluations and 3,000 stored poses per
+1k run. This is not a 10k or sustained result. No default change.
+
+`rsc10-live1`: **direction reversed** at 10k, still depth 8 staged,
+reuse off. Separate 32-task AB warmup, then ABBA (40.11, 35.50, 30.73,
+38.20 tasks/s). Median of rates 39.15 → 33.12/s, median of task costs
+25.56 → 30.35 ms; paired −15.52% (−11.50%, −19.54%). All four runs
+matched 20,447,882,825 evaluations and 30,000 stored poses each, with
+matching per-task signatures. Snapshot wait rose 66.01% paired. Mean
+kernel intervals across consecutive 1k manifest slices ranged from 122
+to 271 ms in the first B run; the last A also started with slow slices.
+Device-wide median SM clocks in run order: 2,160/2,130/2,062/2,085 MHz.
+These event intervals include contention; cause unresolved. No exclusions,
+no promotion and no inference of sustained improvement from the 1k result.
 
 `torsion-jan-audit1`: compile-only staged probes failed the cross-target
 resource gate. Outlining the serial fallback reduced evaluator spill loads
@@ -342,6 +415,14 @@ descriptive whole-block 95% [−0.013%, +19.64%]. Median process VRAM 990 →
 1,051 MiB, RSS 207.38 → 216.30 MiB. Sampled SM clocks differed (2,159.5 →
 2,013.5 MHz). The interval includes zero. Not evidence of a gain over the
 depth-8 control; no change to defaults.
+
+In the `charge-gpu1` isolated recovery test, three GPU replays each passed
+baseline/refill science and DB equality, no-work completed replay and
+interruption after commit followed by resume. The seven-task fixture had
+4 baseline observe groups and 4, 4, 5 refill groups. Group sizes and peak
+bytes depend on scheduling. Check the admission limit, durable journal
+prefix, open intents and per-attempt observe/commit identities, not a fixed
+number of reused tasks or an assumed improvement in group size.
 
 ## Archive ordering only: synthetic CPU experiment (2027-01-01)
 
@@ -951,8 +1032,14 @@ artifact digests, command and exit. The parser requires the observed two-word
 instruction format; do not interpret missing or unsupported dumps as zero.
 `entry.static_shared_bytes` counts only the ptxas `smem` field (zero when
 omitted from a valid summary). The `increased` array includes increases in
-this field. A successful run means the report was produced, not that the
-array is empty. Add launch-time dynamic shared memory separately.
+this field and per-symbol frame and spill increases for **all** outlined
+helpers, not only the evaluator. A new symbol is compared to zero; a rename
+can therefore flag a review. Do not add frame sizes across unrelated calls.
+Replaying 162 local comparison logs under this rule added two sm_120
+spill-store flags on the serial torsion helper (`cold_serial`, `cold_omc`);
+neither variant had passed the earlier cross-architecture gate. A successful
+run means the report was produced, not that the array is empty. Add
+launch-time dynamic shared memory separately.
 
 On sm_120, ptxas 13.2.78, baseline `d0a2dd3a…` used 128 registers,
 624 B stack and 528/1280 B spill stores/loads. Hoisting grid headers
