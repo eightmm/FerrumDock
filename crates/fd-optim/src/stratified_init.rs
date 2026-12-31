@@ -94,20 +94,25 @@ impl HaltonPoseSampler {
         6 + self.torsions
     }
 
+    #[inline(always)]
+    fn coordinate(&self, index: u64, d: usize) -> f64 {
+        let digits = self.permutations.as_ref().map(|p| p[d].as_slice());
+        radical_inverse(index, PRIMES[d], digits)
+    }
+
     /// Unit-cube point `index` (`index >= 1` avoids the all-zero corner).
     pub fn unit_point(&self, index: u64) -> Vec<f64> {
         (0..self.dimensions())
-            .map(|d| {
-                let digits = self.permutations.as_ref().map(|p| p[d].as_slice());
-                radical_inverse(index, PRIMES[d], digits)
-            })
+            .map(|d| self.coordinate(index, d))
             .collect()
     }
 
     /// Pose number `index` of the sequence. Translations lie inside the box,
     /// orientations are unit quaternions and torsions lie in `[-pi, pi)`.
     pub fn pose(&self, index: u64) -> Result<Pose, SearchError> {
-        let u = self.unit_point(index);
+        // Keep the rigid coordinates on the stack and write angles directly
+        // into the pose. No intermediate unit-cube allocation per chain.
+        let u: [f64; 6] = std::array::from_fn(|d| self.coordinate(index, d));
         let (lo, hi) = (self.bounds.min_corner(), self.bounds.max_corner());
         let clamp = |v: f64, a: f64, b: f64| (a + (b - a) * v).clamp(a, b);
         let translation = Vec3::new(
@@ -123,7 +128,9 @@ impl HaltonPoseSampler {
             r1 * s2.cos(),
             r2 * s3.sin(),
         )?;
-        let torsions = u[6..].iter().map(|&v| -PI + TAU * v).collect();
+        let torsions = (6..self.dimensions())
+            .map(|d| -PI + TAU * self.coordinate(index, d))
+            .collect();
         Ok(Pose {
             translation,
             orientation,
@@ -214,6 +221,46 @@ mod tests {
         // An index offset continues the same sequence.
         let all = a.poses(1, 20).unwrap();
         assert_eq!(a.poses(11, 10).unwrap(), all[10..]);
+    }
+
+    #[test]
+    fn pose_matches_unit_cube_at_dimension_and_index_boundaries() {
+        for n in [0, 1, 8, MAX_DIMENSIONS - 6] {
+            for sampler in [
+                HaltonPoseSampler::new(bounds(), n).unwrap(),
+                HaltonPoseSampler::scrambled(bounds(), n, 42).unwrap(),
+            ] {
+                for i in [0, 1, 31, 1024, u64::MAX] {
+                    let u = sampler.unit_point(i);
+                    let p = sampler.pose(i).unwrap();
+                    let lo = sampler.bounds.min_corner();
+                    let hi = sampler.bounds.max_corner();
+                    for (x, a, b, v) in [
+                        (p.translation.x, lo.x, hi.x, u[0]),
+                        (p.translation.y, lo.y, hi.y, u[1]),
+                        (p.translation.z, lo.z, hi.z, u[2]),
+                    ] {
+                        assert_eq!(x.to_bits(), (a + (b - a) * v).clamp(a, b).to_bits());
+                    }
+                    let (r, s) = ((1. - u[3]).sqrt(), u[3].sqrt());
+                    let (a, b) = (TAU * u[4], TAU * u[5]);
+                    assert_eq!(
+                        p.orientation,
+                        UnitQuaternion::new_normalized(
+                            s * b.cos(),
+                            r * a.sin(),
+                            r * a.cos(),
+                            s * b.sin()
+                        )
+                        .unwrap()
+                    );
+                    assert_eq!(p.torsions.len(), n);
+                    for (&v, &angle) in u[6..].iter().zip(&p.torsions) {
+                        assert_eq!(angle.to_bits(), (-PI + TAU * v).to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
