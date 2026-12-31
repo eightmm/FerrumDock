@@ -355,6 +355,15 @@ G3 both declare `torsion-bank` but used different executables. Do not infer
 the historical retry policy from that label or compare raw proposal failure
 counts as if all arms attempted the same number of proposals.
 
+Within the newer binary, G6 → G5 changes random to torsion-bank with
+pool 20, empirical-core-v1 and clash polish fixed. In the same flexible
+stratum, Top-1 changed 48.75% → 46.24% (−2.51 pp [−6.09, +1.08]),
+Top-9 69.53% → 70.25% (+0.72 pp [−1.79, +3.23]) and Joint-1 48.03% →
+45.88% (−2.15 pp [−5.73, +1.43]). Resample the 93 paired targets,
+keeping all three seeds together (10,000 draws, PCG64 seed 20261226,
+descriptive percentile intervals, no multiplicity adjustment). Similar
+mean effort is not identical per-task work. No basis to promote the bank.
+
 ### Reproduction Commands
 
 ```sh
