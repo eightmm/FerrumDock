@@ -2617,6 +2617,71 @@ mod tests {
     }
 
     #[test]
+    fn in_place_clustering_validates_before_moving_or_discarding() {
+        let mut cfg = ClusteringConfig {
+            max_modes: 1,
+            energy_window: Some(1.),
+            ..Default::default()
+        };
+        let mut poses = Vec::new();
+        cluster_top_k_in_place::<DummyCandidate>(&mut poses, &cfg).unwrap();
+        for id in [3, 1, 2] {
+            poses.push(DummyCandidate {
+                id,
+                chain: 0,
+                prop: 0,
+                energy: id as f64,
+                coords: vec![Vec3::new(id as f64 * 3., 0., 0.)],
+            });
+        }
+        // The first pose is outside the window, but must still be validated.
+        poses[0].coords[0].x = f64::INFINITY;
+        let identity = |items: &[DummyCandidate]| {
+            items
+                .iter()
+                .map(|p| (p.id, p.coords.as_ptr(), p.coords[0].x.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let original = identity(&poses);
+        assert_eq!(
+            cluster_top_k_in_place(&mut poses, &cfg),
+            Err(RmsdError::NonFiniteCoordinates)
+        );
+        assert_eq!(identity(&poses), original);
+        poses[0].coords[0].x = 9.;
+        let mut single = poses.clone();
+        cluster_top_k_in_place(&mut single, &cfg).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, 1);
+        cfg.max_modes = 3;
+        cluster_top_k_in_place(&mut poses, &cfg).unwrap();
+        assert_eq!(poses.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn in_place_clustering_supports_zero_sized_non_clone_candidates() {
+        struct Z;
+        impl DiversePoseCandidate for Z {
+            fn sort_energy(&self) -> f64 {
+                0.
+            }
+            fn heavy_coords(&self) -> &[Vec3] {
+                &[Vec3 {
+                    x: 0.,
+                    y: 0.,
+                    z: 0.,
+                }]
+            }
+            fn tie_break_key(&self) -> (usize, usize, u64) {
+                (0, 0, 0)
+            }
+        }
+        let mut poses = vec![Z, Z, Z];
+        cluster_top_k_in_place(&mut poses, &ClusteringConfig::default()).unwrap();
+        assert_eq!(poses.len(), 1);
+    }
+
+    #[test]
     fn in_place_selection_preserves_every_ordered_subset() {
         fn check(order: &mut [usize], n: usize) {
             let mut actual: Vec<_> = (0..order.len()).collect();
