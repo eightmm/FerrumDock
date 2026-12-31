@@ -2157,6 +2157,47 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
     config: &ClusteringConfig,
     support_rmsd_cutoff: f64,
 ) -> Result<Vec<(T, usize)>, RmsdError> {
+    representative_supports(candidates, config, support_rmsd_cutoff, T::clone)
+}
+
+/// Like [`cluster_top_k_with_support`], consuming a finished archive and
+/// moving each selected pose instead of cloning its coordinate buffers.
+/// Support is still counted against the full input before compaction.
+pub fn into_cluster_top_k_with_support<T: DiversePoseCandidate>(
+    mut candidates: Vec<T>,
+    config: &ClusteringConfig,
+    support_rmsd_cutoff: f64,
+) -> Result<(Vec<T>, Vec<usize>), RmsdError> {
+    let reps = representative_supports(&candidates, config, support_rmsd_cutoff, |r| r)?;
+    let mut supports = Vec::with_capacity(reps.len());
+    let mut selected = Vec::with_capacity(reps.len());
+    for (rep, count) in reps {
+        supports.push(count);
+        if size_of::<T>() != 0 {
+            selected.push(
+                candidates
+                    .as_slice()
+                    .element_offset(rep)
+                    .expect("representative belongs to input"),
+            );
+        }
+    }
+    if size_of::<T>() == 0 {
+        candidates.truncate(supports.len());
+    } else {
+        move_selected_to_front(&mut candidates, &selected);
+    }
+    // Don't retain a many-chain pool behind a handful of result modes.
+    candidates.shrink_to_fit();
+    Ok((candidates, supports))
+}
+
+fn representative_supports<'a, T: DiversePoseCandidate, U>(
+    candidates: &'a [T],
+    config: &ClusteringConfig,
+    support_rmsd_cutoff: f64,
+    take: impl Fn(&'a T) -> U,
+) -> Result<Vec<(U, usize)>, RmsdError> {
     if !support_rmsd_cutoff.is_finite() || support_rmsd_cutoff < 0.0 {
         return Err(RmsdError::InvalidInput(
             "support_rmsd_cutoff must be finite and non-negative",
@@ -2292,7 +2333,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
             }
             return Ok(kept
                 .into_iter()
-                .cloned()
+                .map(&take)
                 .zip(counts.iter().copied())
                 .collect());
         }
@@ -2343,7 +2384,7 @@ pub fn cluster_top_k_with_support<T: Clone + DiversePoseCandidate>(
                 chain_set.insert(cid);
             }
         }
-        out.push((rep.clone(), chain_set.len()));
+        out.push((take(rep), chain_set.len()));
     }
     Ok(out)
 }
@@ -2676,6 +2717,11 @@ mod tests {
                 (0, 0, 0)
             }
         }
+        let (kept, counts) =
+            into_cluster_top_k_with_support(vec![Z, Z, Z], &ClusteringConfig::default(), 2.)
+                .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(counts, [1]);
         let mut poses = vec![Z, Z, Z];
         cluster_top_k_in_place(&mut poses, &ClusteringConfig::default()).unwrap();
         assert_eq!(poses.len(), 1);
@@ -4265,6 +4311,15 @@ mod tests {
                     let plain = cluster_top_k(&cands, &cfg).unwrap();
                     let sup = cluster_top_k_with_support(&cands, &cfg, 2.0).unwrap();
                     let want_sup = naive_support(&cands, &plain, &metric, 2.0);
+                    let owned = cands.clone();
+                    let buffers: Vec<_> = owned.iter().map(|c| (c.id, c.coords.as_ptr())).collect();
+                    let (moved, counts) = into_cluster_top_k_with_support(owned, &cfg, 2.).unwrap();
+                    assert_eq!(counts, want_sup);
+                    assert_eq!(moved.len(), plain.len());
+                    for (rep, expected) in moved.iter().zip(&plain) {
+                        assert_eq!(rep.id, expected.id);
+                        assert!(buffers.contains(&(rep.id, rep.coords.as_ptr())));
+                    }
                     assert_eq!(
                         sup.iter().map(|(c, n)| (c.id, *n)).collect::<Vec<_>>(),
                         plain

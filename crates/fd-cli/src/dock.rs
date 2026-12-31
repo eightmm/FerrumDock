@@ -5527,15 +5527,12 @@ impl PreparedDock {
                             &mut slot.pools[t_idx],
                         )
                     });
-                    let (kept, supports): (Vec<_>, Vec<_>) =
-                        fd_optim::rmsd::cluster_top_k_with_support(
-                            &slot.pools[t_idx],
-                            &tcfg.final_clustering(),
-                            fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
-                        )
-                        .map_err(|e| SearchError::from(e).to_string())?
-                        .into_iter()
-                        .unzip();
+                    let (kept, supports) = fd_optim::rmsd::into_cluster_top_k_with_support(
+                        std::mem::take(&mut slot.pools[t_idx]),
+                        &tcfg.final_clustering(),
+                        fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                    )
+                    .map_err(|e| SearchError::from(e).to_string())?;
                     if task.prepared.cfg.opt_ins.audit_resident_candidates {
                         candidate_audit::finish(tcfg, &kept)?;
                     }
@@ -6919,15 +6916,12 @@ impl ContinuousResident {
                         &mut slot.pool,
                     )
                 });
-                let (kept, supports): (Vec<_>, Vec<_>) =
-                    fd_optim::rmsd::cluster_top_k_with_support(
-                        &slot.pool,
-                        &tcfg.final_clustering(),
-                        fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
-                    )
-                    .map_err(|e| SearchError::from(e).to_string())?
-                    .into_iter()
-                    .unzip();
+                let (kept, supports) = fd_optim::rmsd::into_cluster_top_k_with_support(
+                    std::mem::take(&mut slot.pool),
+                    &tcfg.final_clustering(),
+                    fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM,
+                )
+                .map_err(|e| SearchError::from(e).to_string())?;
                 if prepared.cfg.opt_ins.audit_resident_candidates {
                     candidate_audit::finish(tcfg, &kept)?;
                 }
