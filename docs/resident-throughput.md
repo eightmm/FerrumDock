@@ -141,6 +141,19 @@ Snapshot wait fell 85.36 → 36.84 s, but verification wait rose 6.68 →
 116.41 → 126.76 s. These overlapping stages cannot be added or used to
 infer causality. Keep depth 8 as a performance control, not a new default.
 
+`inflight40-live1`, isolated `ff2fd164` with only the admission ceiling
+raised, used the same experimental executable for both arms. Hold streams
+at 32 and depth at 8; compare 32 vs 40 inflight. The pilot (64 ABBA) and
+1k runs (ten pairs, no separate warmup) matched all 20,256 stored task
+signatures against the reference and passed journal and native readback.
+The experimental verifier allowed 40 open intents only in B; the product
+limit remains 32. Pending work peaked at 24 vs 32, but throughput was
+25.12 vs 24.62/s (39.81 vs 40.70 ms/task), paired −1.17% [−8.74%, +2.53%],
+5/10 wins. Median per-run mean search time rose from 731 to 1,047 ms.
+The shared device showed about 76,000 MiB in use versus 1,046/1,154 MiB
+sampled process peaks (medians). Control throughput ranged 20.63–39.57/s;
+these rates are not comparable to the separate 100k run. No promotion.
+
 `jan86-live1`, depth 8 → 6, had lower absolute rates than the other
 sessions: 29.42 → 28.46/s (34.00 → 35.17 ms/task). Median paired change
 −0.47%, whole-block bootstrap 95% [−16.62%, +10.51%] across ten 1k pairs.
