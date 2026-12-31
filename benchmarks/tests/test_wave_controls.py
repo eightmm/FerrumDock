@@ -7,7 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'empirical_scoring'))
-from compare_overlap import compare
+from compare_overlap import compare, check_switches
 from journal_memory import attempt as measure_journal
 from compare_reuse import analyze as reuse_analyze, compare_builds, parse_args as reuse_parse_args, selection_stages, snapshot_stages
 from overlap_pairs import order, validate_receipt
@@ -110,7 +110,8 @@ class WaveControls(unittest.TestCase):
                     dest.mkdir(parents=True)
                     (dest/'batch_manifest.json').write_text(json.dumps(dict(stage_profile_ms=dict(selection))))
 
-            def fake_compare(folder, binaries, reader, sz, *, reference=None):
+            def fake_compare(folder, binaries, reader, sz, *, reference=None, staged_trial=False):
+                self.assertFalse(staged_trial)
                 if reference is not None:
                     reference.setdefault('science', (dict(roster='r'), {}, (dict(calls=1),), dict(base='a', candidate='b')))
                 return json.loads(json.dumps(reports[folder]))
@@ -182,6 +183,65 @@ class WaveControls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'distinct builds'):
                 compare_builds(root, dict(base=exe, candidate=exe), None, 1000)
 
+    def test_staged_trial_only_allows_one_clean_build_and_one_switch(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root/'fd'
+            exe.write_bytes(b'fd')
+            identity = dict(binary=digest(exe), multi=True, ptx='ptx', roster='r', library='l')
+            revision = 'a' * 40
+            for arm in ('base', 'candidate'):
+                folder = root/arm
+                (folder/'1').mkdir(parents=True)
+                batch = dict(stage_timing_ms=dict(prepare_ms_total=1))
+                (folder/'1/batch_manifest.json').write_text(json.dumps(batch))
+                flags = ['--ordered-pair-gradients']
+                if arm == 'candidate':
+                    flags.append('--staged-opt00-workspace')
+                (folder/'plan.json').write_text(json.dumps(dict(flags=flags, inputs={}, script='s')))
+                (folder/'verified.jsonl').write_text('receipt')
+                (folder/'1/results.parquet').write_bytes(b'db')
+                record = dict(n=1, roster='r', receptor_count=4, effort={'calls': 2},
+                              build=[revision, False], embedded_clean_revision=True,
+                              sha256=digest(folder/'1/results.parquet'))
+                proof = dict(identity, reports=[record], expected_revision=revision, verifier='v',
+                             source_verified=True, oom_recovery_allowed=False,
+                             expect_staged_opt00_workspace=arm == 'candidate',
+                             plan_sha256=digest(folder/'plan.json'), records_sha256=digest(folder/'verified.jsonl'))
+                (root/(arm+'.json')).write_text(json.dumps(proof))
+
+            def inspected(folder, reader, size, overlap, *, override):
+                self.assertEqual(override, {'staged_opt00_workspace': True} if folder.name == 'candidate' else None)
+                return identity.copy(), {'id': (dict(total_evaluations=2),)}, dict(wall_ms=1, throughput=1000)
+
+            with patch('compare_reuse.inspect', side_effect=inspected):
+                args = (root, dict(base=exe, candidate=exe), None, 1)
+                report = compare_builds(*args, staged_trial=True)
+                self.assertEqual(report['revision'], revision)
+                self.assertEqual(report['identity']['binary'], digest(exe))
+                for change in [dict(oom_recovery_allowed=True), dict(expected_revision=None),
+                               dict(expect_staged_opt00_workspace=False), dict(expected_revision='b'*40),
+                               dict(reports=[dict(record, restart_summary_sha256='r')])]:
+                    (root/'candidate.json').write_text(json.dumps(dict(proof, **change)))
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        compare_builds(*args, staged_trial=True)
+
+    def test_ordered_switches_match_screen_writer(self):
+        plain = dict(ordered_pair_gradients=True, cuda_mapping='ordered-pair-warp4-per-chain',
+                     reuse_workspaces=False, dynamic_slots=False)
+        staged = dict(plain, staged_opt00_workspace=True,
+                      cuda_mapping='ordered-pair-staged-opt00-warp4-per-chain')
+        flags = ['--staged-opt00-workspace']
+        check_switches({'configuration': plain}, [])
+        check_switches({'configuration': staged}, flags)
+        for config, args in [(plain, flags), (staged, []), (dict(plain, reuse_workspaces=0), []),
+                             (dict(plain, staged_opt00_workspace=False), []),
+                             (dict(staged, cuda_mapping=plain['cuda_mapping']), flags),
+                             (dict(plain, cuda_mapping=staged['cuda_mapping']), [])]:
+            with self.subTest(config=config, args=args), self.assertRaises(ValueError):
+                check_switches({'configuration': config}, args)
+
     def test_paired_order_and_receipts_fail_closed(self):
         lines = [f'time {i//2+1} {mode}' for i, mode in enumerate(['inline','overlap','overlap','inline']*5)]
         order(lines)
@@ -205,6 +265,12 @@ class WaveControls(unittest.TestCase):
             proof = dict(identity, source_verified=True, multi=True, reports=[record],
                          plan_sha256=digest(root/'plan.json'), records_sha256=digest(root/'verified.jsonl'))
             self.assertEqual(validate_receipt(root, 1000, identity, proof), record['effort'])
+            staged = dict(proof, expect_staged_opt00_workspace=True)
+            self.assertEqual(validate_receipt(root, 1000, identity, staged, staged=True), record['effort'])
+            for evidence, expected in [(proof, True), (staged, False),
+                                       (dict(proof, expect_staged_opt00_workspace=1), True)]:
+                with self.assertRaises(ValueError):
+                    validate_receipt(root, 1000, identity, evidence, staged=expected)
             for field in ('binary', 'ptx', 'library', 'source_verified', 'plan_sha256', 'records_sha256'):
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     validate_receipt(root, 1000, identity, dict(proof, **{field: False}))

@@ -189,6 +189,22 @@ prevents mixing the two modes. The flag is absent by default. Run
 assigned GPU before any performance comparison. Neither device parity nor
 throughput is established by the host-side tests.
 
+For a paired trial use the same clean binary twice with `scale_wave.py
+--multi --multi-overlap`, adding `--staged-opt00-workspace` only under
+`PAIR/candidate`. Keep the control under `PAIR/base`. Verify each with
+`verify_scale.py --expected-revision SHA` and the source roster and fixtures;
+only the candidate gets `--expect-staged-opt00-workspace`. Write proofs to
+`PAIR/{base,candidate}.json`. Run `compare_reuse.py PAIR FD FD READER
+PAIR/pair.json SIZE --staged-workspace-trial`. This mode requires identical
+binary hashes, uninterrupted runs, no OOM recovery allowance and matching
+per-task results. Ordinary build comparisons still require distinct binaries.
+For ten alternating numbered pairs use the same switch with `--abba` and
+the parent directory and a fresh report path. An off staging flag is **absent**,
+not JSON false: the previous comparator rejected an archived ordinary run at
+`wrong switch: staged_opt00_workspace`. After correction all ten archived
+Overlap2-direct1 pairs matched (1,000 tasks and 2,044,349,731 evaluations per
+launch). Those runs did not exercise the staging trial.
+
 **Allocation replay (2026-12-31, host model only).** For each of 100,000
 checked packed rows, construct the 3PTB Vina descriptor, validate it, and
 query both layouts at 1,024 chains. Exact-size mean device requests were

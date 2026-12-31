@@ -15,6 +15,7 @@ import time
 from recovery_wave import CUDA_FLAGS as FLAGS, assign_receptors, by_task
 from run_throughput_bench import REPO, Runner, require
 from speed55 import sha, signature
+from verify_scale import check_batch_mapping
 
 
 
@@ -152,6 +153,14 @@ def apply_override(flags, override):
     return flags
 
 
+def check_switches(batch, flags):
+    # Unlike the always-recorded switches, the staged trial is absent when off.
+    check_batch_mapping(batch, SWITCHES['staged_opt00_workspace'] in flags)
+    for name, flag in SWITCHES.items():
+        if name != 'staged_opt00_workspace':
+            require(batch['configuration'].get(name) is (flag in flags), f'wrong switch: {name}')
+
+
 def check_override_receipt(configuration, override):
     (name, value), = override.items()
     if name in SWITCHES:
@@ -268,6 +277,7 @@ def main(fd,local,reader,out,*sizes,multi=False,inline_verify=False,multi_overla
                 watch.wait()
         m = json.loads((dest/'batch_manifest.json').read_text())
         groups = summarize(m,tasks)
+        check_switches(m, flags)
         if override:
             check_override_receipt(m['configuration'], override)
         if multi_overlap:

@@ -16,7 +16,9 @@ def order(lines, arms=('inline', 'overlap')):
     require(actual == expected, 'wrong ABBA order or missing launches')
 
 
-def validate_receipt(root, size, identity, proof):
+def validate_receipt(root, size, identity, proof, *, staged=False):
+    require(proof.get('expect_staged_opt00_workspace', False) is staged,
+            'wrong staged workspace receipt')
     require(proof['source_verified'] and proof['multi'] and
             proof['plan_sha256'] == sha(root/'plan.json') and
             proof['records_sha256'] == sha(root/'verified.jsonl') and
