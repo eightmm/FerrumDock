@@ -26,6 +26,10 @@ TRACE = r'''
         std::cerr << "\n";
     };
     emit("init", tmp);'''
+# Strict --dock-only stderr, as printed by vina127_reference.rs.
+NUMBER = r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?'
+EVENT = rf'(?:init|trial|hunt|save) [0-9]+(?: -?{NUMBER}){{8,}} +# chain=[0-9]+'
+FOOTER = rf'timing setup_s=({NUMBER}) dock_and_output_s=({NUMBER})'
 
 
 def instrument(source, dest):
@@ -49,12 +53,19 @@ def instrument(source, dest):
 
 def read(path, upstream, *, dock_only=False):
     chains, work = [], []
-    lines = path.read_text().splitlines()
-    if dock_only and not upstream:
-        if not lines or not re.fullmatch(r'timing setup_s=[0-9.]+ dock_and_output_s=[0-9.]+', lines[-1]):
+    text = path.read_text()
+    strict = dock_only and not upstream
+    if strict:
+        # Only newlines separate records; splitlines() would also hide form feeds etc.
+        lines = text.removesuffix('\n').split('\n')
+        footer = re.fullmatch(FOOTER, lines.pop())
+        if not footer or not all(math.isfinite(float(v)) for v in footer.groups()):
             raise ValueError('missing dock timing footer')
-        lines.pop()
+    else:
+        lines = text.splitlines()
     for line in lines:
+        if strict and not re.fullmatch(EVENT, line):
+            raise ValueError(f'unexpected trace line: {line[:80]!r}')
         fields = line.partition('#')[0].split()
         if not fields:
             continue

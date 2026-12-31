@@ -60,13 +60,16 @@ def max_solve_calls(atoms):
     return 1 + 10 * ((25 + atoms) // 3)
 
 
-def compare(raw, order, upstream, expected_proposals=None):
+def compare(raw, order, upstream, expected_proposals=None, *, serial=False):
     lines = raw.splitlines()
-    require(raw.endswith('\n') and len(lines) >= 5 and
-            lines[:2] == ['numerics=cpp-search-audit', 'cpu_workers=8'], 'not strict full search')
-    counters = re.fullmatch(WORK, lines[2])
+    # Serial producer output has no cpu_workers line; the caller says which form to expect.
+    preamble = ['numerics=cpp-search-audit'] + ([] if serial else ['cpu_workers=8'])
+    start = len(preamble)
+    require(raw.endswith('\n') and len(lines) >= start + 3 and lines[:start] == preamble,
+            'not strict full search')
+    counters = re.fullmatch(WORK, lines[start])
     header = re.fullmatch(r'finalization=vina127 margin=0\.0001 slope=1000000 energy_range=100 '
-                          r'outside=([0-9]) total=([1-9]) best_penalty=(\S+)', lines[3])
+                          r'outside=([0-9]) total=([1-9]) best_penalty=(\S+)', lines[start+1])
     require(counters and header, 'invalid CPU search or finalization header')
     work = dict(zip(COUNTERS, map(int, counters.groups())))
     outside, total, best_penalty = int(header[1]), int(header[2]), float(header[3])
@@ -79,14 +82,14 @@ def compare(raw, order, upstream, expected_proposals=None):
             and (expected_proposals is None or proposals == expected_proposals)
             and 2 * (proposals + saves) <= searches <= max_calls * (proposals + saves)
             and 2 * total <= refinements <= 5 * max_calls * total and scores == total, 'invalid search effort')
-    require(len(lines) == 4 + total and 0 < len(upstream) <= 9 and order, 'bad rank count')
+    require(len(lines) == start + 2 + total and 0 < len(upstream) <= 9 and order, 'bad rank count')
     for atoms, ref in upstream:
         require(atoms.keys() == order.keys() and ref is not None and math.isfinite(ref)
                 and all(len(v[1]) == 3 and all(map(math.isfinite, v[1])) for v in atoms.values()),
                 'atom serial or score drift')
     deltas = []
     emitted = rejected = 0
-    for i, line in enumerate(lines[4:], 1):
+    for i, line in enumerate(lines[start+2:], 1):
         record = re.fullmatch(r'(rank|outside_energy_range)=([1-9]) affinity=(-?[0-9]+(?:\.[0-9]+)?) '
                               r'penalty=([0-9]+(?:\.[0-9]+)?)(?: coords=(.+))?', line)
         require(record and int(record[2]) == i, 'bad rank')
@@ -126,14 +129,14 @@ def check_inputs(folder, hashes):
             digest(folder/name) == h for name, h in hashes.items()), f'input drift: {folder.name}')
 
 
-def compare_files(raw, folder, ref):
+def compare_files(raw, folder, ref, *, serial=False):
     ligand = folder/'ligand.pdbqt'
     order = parse_poses(ligand)[0][0]
     upstream = parse_poses(ref)
     require(all(atoms.keys() == order.keys() and all(atoms[k][0] == order[k][0] for k in order)
                 for atoms, _ in upstream), 'wheel atom identity drift')
     steps, _ = search_schedule(ligand, len(order))
-    return compare(raw, order, upstream, 8 * steps)
+    return compare(raw, order, upstream, 8 * steps, serial=serial)
 
 
 def freeze(manifest, old, wheel):

@@ -55,6 +55,56 @@ class StrictPanelTests(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 compare(self.raw.replace(old, new), {2: None, 1: None}, [(self.atoms, -3.002)])
 
+    def test_explicit_serial_mode(self):
+        order, upstream = {2: None, 1: None}, [(self.atoms, -3.002)]
+        serial = self.raw.replace('cpu_workers=8\n', '')
+        self.assertEqual(compare(serial, order, upstream, 16000, serial=True),
+                         compare(self.raw, order, upstream, 16000))
+        for kwargs in ({}, {'serial': False}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                compare(serial, order, upstream, **kwargs)
+
+        lines = serial.splitlines(keepends=True)
+        for worker in ('cpu_workers=8', 'cpu_workers=1', 'cpu_workers=', 'cpu_workers=x', ' cpu_workers=8'):
+            for at in range(len(lines) + 1):
+                raw = ''.join(lines[:at] + [worker + '\n'] + lines[at:])
+                with self.subTest(worker=worker, at=at), self.assertRaises(ValueError):
+                    compare(raw, order, upstream, serial=True)
+        # Parallel mode still needs exactly one well-formed worker line.
+        for worker in ('', 'cpu_workers=\n', 'cpu_workers=x\n', 'cpu_workers=8 \n', 'cpu_workers=8\n' * 2):
+            with self.subTest(worker=worker), self.assertRaises(ValueError):
+                compare(self.raw.replace('cpu_workers=8\n', worker), order, upstream)
+
+        for raw in (''.join(lines[:-1]), serial[:-1], serial + lines[-1], serial + '\n',
+                    serial + 'task=0 error=failed\n', serial + lines[1]):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                compare(raw, order, upstream, serial=True)
+        with self.assertRaises(ValueError):
+            compare(serial, order, upstream, 16008, serial=True)
+        for old, new in [('proposals: 16000', 'proposals: 16001'), ('search_calls: 400000', 'search_calls: 1'),
+                         ('score_calls: 2', 'score_calls: 1')]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                compare(serial.replace(old, new), order, upstream, serial=True)
+
+    def test_compare_files_serial_mode_and_effort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            ligand = folder/'ligand.pdbqt'
+            ligand.write_text(''.join(
+                f'ATOM  {i:5d} {name:4s}{"":14s}{x:8.3f}{y:8.3f}{z:8.3f}{"":23s}{kind}\n'
+                for i, ((name, kind), (x, y, z)) in reversed(self.atoms.items())))
+            ref = folder/'wheel'
+            ref.write_text('MODEL 1\nREMARK VINA RESULT: -3.002 0 0\n' + ligand.read_text() + 'ENDMDL\n')
+            parallel = self.raw.replace('16000', str(8 * 105 * 112))
+            serial = parallel.replace('cpu_workers=8\n', '')
+            report = strict_panel.compare_files(serial, folder, ref, serial=True)
+            self.assertEqual(report, strict_panel.compare_files(parallel, folder, ref))
+            self.assertEqual(report['all_match'], 1)
+            wrong_effort = self.raw.replace('cpu_workers=8\n', '')
+            for raw, kwargs in [(serial, {}), (parallel, {'serial': True}), (wrong_effort, {'serial': True})]:
+                with self.subTest(raw=raw, kwargs=kwargs), self.assertRaises(ValueError):
+                    strict_panel.compare_files(raw, folder, ref, **kwargs)
+
     def test_validate_unpaired_wheel_mode(self):
         with self.assertRaises(ValueError):
             compare(self.raw, {2: None, 1: None}, [(self.atoms, -3.002), (self.atoms, None)])

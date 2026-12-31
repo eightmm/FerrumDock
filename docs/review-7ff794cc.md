@@ -34,6 +34,19 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   `5365cb21` with unrelated CLI grid edits; strict reference sources and
   lockfile matched the revision. Old parallel binary unavailable. This is
   output and aggregate effort agreement, not complete trajectory parity.
+- P0-05 `trace139-jan1` (2027-01-01): seed 42, eight chains per target,
+  full search schedules, serial Rust diagnostic vs instrumented C++.
+  Independent replay `trace139-proof1` matched final search call counts
+  on 1,112/1,112 chains (1,237,801,853 per engine), all 50,093 events
+  observed through proposal 16 (exact stages, counts and energies;
+  equivalent-pose max delta 1.43e-14 or less vs tolerance 1e-12), and
+  serialized C++ scores vs the local wheel on 139/139 targets. Rust stdout
+  matched archived parallel output except for the worker line, 1,250 ranks.
+  `trace139-current1` repeated those checks with stricter dock-only trace
+  parsing. `serial-mode-final1` verified the separate native serial outputs
+  with `compare_files(..., serial=True)`; parallel remains the default.
+  The initial parser failure stands. Not an every-step trajectory comparison,
+  independent accuracy measurement or GPU qualification.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
