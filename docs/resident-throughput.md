@@ -169,6 +169,14 @@ First-iteration trials accounted for only 3.65% of all calls. These counters
 require a matching diagnostic host and PTX with extended scratch storage;
 never pair the instrumented kernel with a stock host. No timing inference.
 
+`phase-live1` compared clean `ff2fd164` with an isolated two-phase FIFO
+relaunch before CPU candidate extraction (32 streams and inflight, depth
+8, reuse on). The 64 ABBA pilot and 1k ten-pair run matched all 20,256
+stored task signatures and passed journal and native readback. Marginal
+medians were 31.82 vs 31.93/s (31.51 vs 31.31 ms/task), but the median
+within-pair change was −1.91% [−3.99%, +1.05%], only 4/10 wins. The
+number of simultaneously ready slots was not measured. No promotion.
+
 `inflight40-live1`, isolated `ff2fd164` with only the admission ceiling
 raised, used the same experimental executable for both arms. Hold streams
 at 32 and depth at 8; compare 32 vs 40 inflight. The pilot (64 ABBA) and
