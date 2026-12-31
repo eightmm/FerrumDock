@@ -17,7 +17,7 @@ STAGED = 'ordered-pair-staged-opt00-warp4-per-chain'
 def batch_config(staged):
     config = dict(ordered_pair_gradients=True, cuda_mapping=STAGED if staged else ORDERED)
     if staged:
-        config['staged_opt00_workspace'] = True
+        config.update(staged_opt00_workspace=True, reuse_workspaces=False, dynamic_slots=False)
     return config
 
 
@@ -258,6 +258,26 @@ class VerifyScaleWorkspace(unittest.TestCase):
                     root, staged_plan=False, staged_warm=False, staged_measured=False, **kwargs)
                 with self.assertRaisesRegex(ValueError, pattern):
                     run_cli(root, library, ptx, row)
+
+    def test_staged_rejects_second_workspace_axis(self):
+        for key in ('reuse_workspaces', 'dynamic_slots'):
+            flags = STAGED_FLAGS + ['--' + key.replace('_', '-')]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_scale.check_plan_workspace(dict(flags=flags, override={'staged_opt00_workspace': True}), True)
+            with self.subTest(config=key), self.assertRaises(ValueError):
+                verify_scale.check_batch_mapping(dict(configuration=batch_config(True) | {key: True}), True)
+
+    def test_clean_warmup_rejects_recovery_or_record_drift(self):
+        for staged in (True, False):
+            for actual, recorded in ((1, 1), (0, 1)):
+                with tempfile.TemporaryDirectory() as tmp, self.subTest(staged=staged, actual=actual):
+                    root = Path(tmp)
+                    batch = dict(configuration=batch_config(staged), batches=dict(workspace_oom_splits=actual))
+                    entry = dict(name='warm', batches=dict(workspace_oom_splits=recorded))
+                    args = make_scale_run(root, staged_plan=staged, staged_warm=staged, staged_measured=staged,
+                                          warm_batch_override=batch, warm_record=entry)
+                    with self.assertRaisesRegex(ValueError, 'OOM'):
+                        run_cli(root, *args, ['--expect-staged-opt00-workspace'] if staged else [])
 
     def test_warm_batch_must_match_workspace_mode(self):
         # Staged mode rejects ordinary warm batch, missing warm dir, empty warm dir, and misplaced counters.

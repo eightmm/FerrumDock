@@ -21,6 +21,14 @@ class ScaleEffortTests(unittest.TestCase):
             missing_chains=1, missing_proposals=6, init_attempts=8,
             init_failures=5, proposal_failures=2))
 
+    def test_steps_require_positive_integer_even_when_counters_match(self):
+        for steps in (True, 0, 1.0):
+            e = dict(self.effort, mc_proposals_requested=int(steps)*4, mc_proposals_completed=int(steps)*3,
+                     total_local_solves=8+int(steps)*3, failed_local_solves=5,
+                     truncated_local_solves=2+int(steps)*3, total_evaluations=80)
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                decompose_effort(e, steps)
+
     def test_rejects_inconsistent_counters(self):
         for patch in (dict(chains_completed=5), dict(chains_completed=True),
                       dict(mc_proposals_completed=17), dict(mc_proposals_requested=25),

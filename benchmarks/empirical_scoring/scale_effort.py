@@ -7,6 +7,9 @@ search evaluation cap. This reconstructs counts, not termination reasons.
 
 def decompose_effort(e, steps):
     """Check the fixed four-attempt, 128-evaluation policy for one task."""
+    if type(steps) is not int or steps <= 0:
+        raise ValueError('expected positive integer MC steps')
+
     def counter(key):
         value = e.get(key)
         if type(value) is not int or value < 0:

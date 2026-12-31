@@ -80,6 +80,8 @@ def check_plan_workspace(plan, expect_staged_opt00_workspace):
             require(flags.count(flag) == 1 and flags[flags.index(flag)+1:][:1] == [value],
                     f'expected {flag} {value} in plan flags')
         require('--ragged-mc' not in flags, 'staged OPT00 workspace plan forbids --ragged-mc')
+        require(not any(f.partition('=')[0] in ('--reuse-workspaces', '--dynamic-slots') for f in flags),
+                'staged OPT00 workspace plan forbids additional workspace switches')
         staged_flags = [f for f in flags if _is_staged_flag(f)]
         require(staged_flags == [STAGED_FLAG], 'plan flags must opt in to --staged-opt00-workspace')
         require(isinstance(override, dict) and list(override) == [STAGED_OVERRIDE] and
@@ -114,12 +116,14 @@ def check_batch_mapping(batch, expect_staged_opt00_workspace):
     require(config.get('ordered_pair_gradients') is True, 'expected ordered_pair_gradients')
     if expect_staged_opt00_workspace:
         require(config.get(STAGED_OVERRIDE) is True, 'expected staged_opt00_workspace')
+        require(config.get('reuse_workspaces') is False and config.get('dynamic_slots') is False,
+                'expected staged workspace as the sole switch')
     else:
         require(STAGED_OVERRIDE not in config, 'unexpected staged_opt00_workspace')
     require(config.get('cuda_mapping') == mapping, 'wrong batch cuda_mapping')
 
 
-def check_warm_batch(root, expect_staged_opt00_workspace):
+def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_oom_recovery=False):
     require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
     warm_dir = root / 'warm'
     warm_manifest = warm_dir / 'batch_manifest.json'
@@ -128,7 +132,9 @@ def check_warm_batch(root, expect_staged_opt00_workspace):
         return None
     require(warm_manifest.is_file(), 'missing warm batch manifest')
     data = warm_manifest.read_bytes()
-    check_batch_mapping(json.loads(data), expect_staged_opt00_workspace)
+    batch = json.loads(data)
+    check_batch_mapping(batch, expect_staged_opt00_workspace)
+    check_oom_counters(batch, record=record, allow_oom_recovery=allow_oom_recovery)
     return hashlib.sha256(data).hexdigest()
 
 
@@ -357,7 +363,8 @@ def main(argv=None):
     require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'wrong scale run roster')
     if isinstance(records[0], dict) and isinstance(records[0].get('batches'), dict):
         require(STAGED_OVERRIDE not in records[0]['batches'], 'misplaced staged_opt00_workspace in warm record')
-    warm_digest = check_warm_batch(args.root, args.expect_staged_opt00_workspace)
+    warm_digest = check_warm_batch(args.root, args.expect_staged_opt00_workspace, record=records[0],
+                                   allow_oom_recovery=args.allow_oom_recovery)
     if args.source:
         require(digest(args.source) == plan['source'], 'source hash mismatch')
         source = json.loads(args.source.read_text())['tasks']

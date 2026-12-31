@@ -24,13 +24,27 @@ comparison also includes the host admission change. No slow arms excluded.
 Use `compare_reuse.py ... --reuse-workspace-trial` to isolate idle reuse on
 one clean binary, not to simultaneously switch the staged layout.
 
+With that single switch on `c14ff2aa` (same five-block design), median
+throughput was 36.35 → 38.42 tasks/s (27.51 → 26.03 ms/task amortized).
+Reuse won 8/10 pairs but the paired +4.37% interval [−32.03, +5.93] includes
+zero. Pairs 7 and 8 both regressed by over 32% and are retained. Median
+`resident_ws_drop` fell from 2418 to 2.59 ms, while sampled process VRAM
+rose from 806 to 970 MiB and RSS from 204 to 207 MiB. All 20 databases
+matched the earlier bounded runs in task outputs and work. No default change.
+This trial predates `83914918`, which counts the just-returned idle workspace
+when deciding whether to flush retired buffers. With 5 MB active, 5 MB
+returned and 2 MB retired, the mock now retains all at 12,000,000 bytes and
+flushes the retired buffers at 11,999,999 bytes, with profiling on or off.
+
 Replayed all 60 databases from these and the staged comparison below. Every
 launch had identical per-task effort, ranked poses and artifact hashes. These
 are repeated runs of 1,000 tasks, not 60,000 independent ligands. **All 1,000
 tasks wrote results and all had some chain shortfall.** 11,642 chains did not
 initialize (1–57 per task), hence 174,630 missing proposals. Of 998,750 failed
 solves, 375,152 were initialization failures and 623,598 proposal failures.
-Among the 262 tasks with ≥8 torsions, 3,068 chains did not initialize. This
+For ≥8 torsions the shortfall was 3,068/268,288 (1.1435%, 262 tasks),
+versus 8,574/755,712 (1.1346%, 738 tasks) for <8. These similar rates do
+not explain the flexible-ligand pose coverage gap on separate panels. This
 is not an accuracy panel or a diagnosis of individual solver terminations.
 
 `verify_scale.py` checks the ordinary unbudgeted random-start MC accounting:
@@ -459,7 +473,18 @@ entry spill counts on sm_75, sm_89 or sm_120. Static instructions and
 compiler reports are not dynamic memory transactions or evidence of
 throughput. No bundled PTX or default changed from these probes.
 
-**K3a BFGS vector reuse (2026-12-31, offline only).** Against the same
+**K3a follow-up on Blackwell (2026-12-31).** Seven isolated images passed
+edge and full-state comparisons on the tested shapes. Four fixtures, seed 40
+warmup then 42/44, single stream, ordered staged OPT00, 1024 × 15 × 128,
+five crossover blocks per image. Paired median kernel time changes:
+`reuse5_padded` −1.45%, `reuse5_padded_onlyhy` −0.31%, `column_all` −1.56%,
+`radial1_col` −2.59% [−2.66, −2.46], `radial2_col` −5.71% [−13.92, −1.66],
+`radial1_rn` −2.75% [−12.32, −2.26], `radial2_rn` −1.68%. Shared-device
+variability was substantial; intervals are unadjusted for multiple variants.
+These tests used the original host allocation, not compact buffers. No
+screen speedup, production PTX change or memory reduction follows from them.
+
+**K3a BFGS vector reuse (2026-12-31, offline analysis).** Against the same
 `d0a2dd3a…` PTX, a probe (`89db019e…`) uses five instead of eight live
 vectors per chain and a dense `d*d` Hessian stride. After acceptance,
 `s`, `y`, `Hy` temporarily occupy `z`, `grad`, `direction`; no exit is
@@ -476,7 +501,7 @@ but removed one WARPSYNC instruction; keep it separate pending a fence audit.
 Require same-device bitwise state, pose, rebind and effort checks and
 paired end-to-end timings before considering any kernel change.
 
-**K3a column storage (offline only).** The `column_all` probe keeps
+**K3a column storage (offline analysis).** The `column_all` probe keeps
 both host strides, uses the same three aliases, and addresses logical
 `H[i,j]` as `j*d+i` for both products and the update. Do not assume bitwise
 symmetry of H. Retain the original inner summation order and asymmetric

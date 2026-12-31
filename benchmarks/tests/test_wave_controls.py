@@ -195,8 +195,10 @@ class WaveControls(unittest.TestCase):
                 folder = root/arm
                 (folder/'1').mkdir(parents=True)
                 (folder/'warm').mkdir()
-                (folder/'warm/batch_manifest.json').write_text('{}')
-                batch = dict(stage_timing_ms=dict(prepare_ms_total=1))
+                batch = dict(stage_timing_ms=dict(prepare_ms_total=1), batches=dict(workspace_oom_splits=0),
+                             configuration=dict(reuse_workspaces=False, dynamic_slots=False, resident_stream_limit=32,
+                                                max_inflight=32, verify_overlap=16, verify_overlap_receptors=4))
+                (folder/'warm/batch_manifest.json').write_text(json.dumps(batch))
                 (folder/'1/batch_manifest.json').write_text(json.dumps(batch))
                 flags = ['--ordered-pair-gradients']
                 if arm == 'candidate':
@@ -209,6 +211,7 @@ class WaveControls(unittest.TestCase):
                               sha256=digest(folder/'1/results.parquet'))
                 proof = dict(identity, reports=[record], expected_revision=revision, verifier='v',
                              source_verified=True, oom_recovery_allowed=False,
+                             effort_validator=digest(Path(__file__).resolve().parents[1]/'empirical_scoring/scale_effort.py'),
                              expect_staged_opt00_workspace=arm == 'candidate', warm_batch_verified=True,
                              warm_batch_sha256=digest(folder/'warm/batch_manifest.json'),
                              plan_sha256=digest(folder/'plan.json'), records_sha256=digest(folder/'verified.jsonl'))
@@ -244,13 +247,16 @@ class WaveControls(unittest.TestCase):
                 (folder/'1').mkdir(parents=True)
                 (folder/'warm').mkdir()
                 reuse = arm == 'candidate'
-                batch = dict(configuration=dict(reuse_workspaces=reuse), stage_timing_ms=dict(prepare_ms_total=1))
+                batch = dict(configuration=dict(reuse_workspaces=reuse, dynamic_slots=False, resident_stream_limit=32,
+                                                max_inflight=32, verify_overlap=16, verify_overlap_receptors=4),
+                             batches=dict(workspace_oom_splits=0), stage_timing_ms=dict(prepare_ms_total=1))
                 for name in ('1', 'warm'):
                     (folder/name/'batch_manifest.json').write_text(json.dumps(batch))
                 flags = ['--ordered-pair-gradients'] + (['--reuse-workspaces'] if reuse else [])
                 (folder/'plan.json').write_text(json.dumps(dict(flags=flags, inputs={}, script='s')))
                 record = dict(build=[revision, False], embedded_clean_revision=True)
                 proof = dict(reports=[record], expected_revision=revision, verifier='v',
+                             effort_validator=digest(Path(__file__).resolve().parents[1]/'empirical_scoring/scale_effort.py'),
                              oom_recovery_allowed=False, warm_batch_verified=True,
                              warm_batch_sha256=digest(folder/'warm/batch_manifest.json'))
                 (root/(arm+'.json')).write_text(json.dumps(proof))
@@ -268,7 +274,21 @@ class WaveControls(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     compare_builds(*args, reuse_trial=True, staged_trial=True)
                 warm = root/'candidate/warm/batch_manifest.json'
-                warm.write_text(json.dumps(dict(configuration=dict(reuse_workspaces=False))))
+                for stale in (None, '0'*64):
+                    for arm in ('base', 'candidate'):
+                        path = root/(arm+'.json')
+                        previous = json.loads(path.read_text())
+                        path.write_text(json.dumps(dict(previous, effort_validator=stale)))
+                    with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, 'validator'):
+                        compare_builds(*args, reuse_trial=True)
+                base = root/'base.json'
+                base.write_text(json.dumps(dict(json.loads(base.read_text()), effort_validator=proof['effort_validator'])))
+                for key, value in [('dynamic_slots', True), ('resident_stream_limit', 8), ('verify_overlap', 0)]:
+                    warm.write_text(json.dumps(dict(batch, configuration=batch['configuration'] | {key: value})))
+                    (root/'candidate.json').write_text(json.dumps(dict(proof, warm_batch_sha256=digest(warm))))
+                    with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'warm'):
+                        compare_builds(*args, reuse_trial=True)
+                warm.write_text(json.dumps(dict(batch, configuration=batch['configuration'] | {'reuse_workspaces': False})))
                 proof['warm_batch_sha256'] = digest(warm)
                 (root/'candidate.json').write_text(json.dumps(proof))
                 with self.assertRaisesRegex(ValueError, 'warm'):

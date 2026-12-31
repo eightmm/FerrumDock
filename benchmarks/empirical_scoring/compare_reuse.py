@@ -8,7 +8,7 @@ import statistics
 from compare_overlap import compare, inspect, require, sha
 from overlap_pairs import order, telemetry, validate_receipt, write_report
 from cpu_cache_pairs import paired
-from verify_scale import check_build
+from verify_scale import check_build, check_oom_counters
 
 
 def compare_builds(root, binaries, reader, size, *, reference=None, staged_trial=False, reuse_trial=False):
@@ -35,15 +35,23 @@ def compare_builds(root, binaries, reader, size, *, reference=None, staged_trial
             flags.remove('--staged-opt00-workspace')
         if reuse:
             flags.remove('--reuse-workspaces')
-        common = (effort, plan['inputs'], plan['script'], flags, proof['verifier'], proof.get('effort_validator'))
+        require(proof.get('effort_validator') == sha(Path(__file__).with_name('scale_effort.py')),
+                'missing or stale effort validator; reverify both runs')
+        common = (effort, plan['inputs'], plan['script'], flags, proof['verifier'], proof['effort_validator'])
+        batch = json.loads((folder/str(size)/'batch_manifest.json').read_text())
         if trial:
             record, = proof['reports']
             require(proof.get('warm_batch_verified') is True and
                     proof.get('warm_batch_sha256') == sha(folder/'warm/batch_manifest.json'),
                     'missing or changed warm batch')
-            if reuse_trial:
-                warm = json.loads((folder/'warm/batch_manifest.json').read_text())
-                require(warm['configuration'].get('reuse_workspaces') is reuse, 'wrong warm reuse policy')
+            warm = json.loads((folder/'warm/batch_manifest.json').read_text())
+            check_oom_counters(warm)
+            cfg = warm['configuration']
+            require(cfg.get('reuse_workspaces') is reuse and cfg.get('dynamic_slots') is False,
+                    'wrong warm workspace policy')
+            for field in ('resident_stream_limit', 'max_inflight', 'verify_overlap', 'verify_overlap_receptors'):
+                require(type(cfg.get(field)) is int and cfg[field] == batch['configuration'].get(field),
+                        f'warm policy drift: {field}')
             revision = proof.get('expected_revision')
             require(revision and check_build(*record['build'], expected_revision=revision) and
                     record.get('embedded_clean_revision') is True and
@@ -59,7 +67,6 @@ def compare_builds(root, binaries, reader, size, *, reference=None, staged_trial
         if reference is not None:
             science = (identity, signatures, common, hashes)
             require(reference.setdefault('science', science) == science, 'across-launch scientific drift')
-        batch = json.loads((folder/str(size)/'batch_manifest.json').read_text())
         measures['prepare_ms_total'] = batch['stage_timing_ms']['prepare_ms_total']
         results[key] = identity, signatures, measures
     result = compare(results['base'], results['candidate'])
