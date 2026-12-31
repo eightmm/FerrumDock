@@ -834,11 +834,10 @@ mod linux {
             result
         }
 
+        /// A successful context fallback can retire leases after a failed stream
+        /// wait. It cannot certify the uploaded state for workspace reuse.
         pub(crate) fn drain(&self) -> bool {
-            if self.has_pending_work() {
-                let _ = self.synchronize();
-            }
-            !self.has_pending_work()
+            !self.has_pending_work() || self.synchronize().is_ok()
         }
     }
     impl Drop for CudaStream {
@@ -2422,6 +2421,27 @@ mod linux {
             assert_eq!(TEST_MODULE_UNLOADS.get(), 1);
             drop(second);
             assert_eq!(TEST_MODULE_UNLOADS.get(), 2);
+        }
+
+        #[test]
+        fn recovery_wait_preserves_stream_error_after_successful_context_drain() {
+            unsafe extern "C" fn failed_wait(_: *mut c_void) -> c_int {
+                700
+            }
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            Arc::get_mut(&mut driver).unwrap().stream_sync = failed_wait;
+            let stream = CudaStream {
+                context: mock_context(driver),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            stream.track_resources([]).unwrap();
+            assert!(stream.has_pending_work());
+            assert!(!stream.drain());
+            assert!(!stream.has_pending_work());
+            stream.context.ensure_submissions().unwrap();
+            assert!(stream.drain());
         }
 
         #[test]
