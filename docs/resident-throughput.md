@@ -308,6 +308,14 @@ two words −1.870% [−4.004, −1.617]. Combined variants (`wc2-combo`):
 `early_col` −1.815%, `swap_col` −2.678%, `swap_alias_col` **+52.837%**
 [−18.814, +72.927]. Edge and timed state checks passed, but control medians
 varied from 497 to 1,061 ms across experiments. Do not add the gains.
+`strip-live1`: warp lanes load consecutive 32-element tiles of the norm
+and/or dot inputs. Shuffle accumulation retains ascending index order, not a
+tree sum. Edge and timed snapshot/effort comparisons passed. Paired kernel
+changes: norm −1.495%, dot −0.174%, both −1.909% [−1.963, −1.805].
+Both together: 497.15 → 487.91 ms, lower in 10/10 pairs on **each** fixture
+(3PTB −5.03%, 10GS −1.51%, 1HSG −0.95%, 1STP −4.21%). Exploratory tests
+on the same four fixtures are not independent replications or a proof that
+all FP32 contractions and exceptional inputs agree across devices.
 None establishes faster end-to-end screening. Bundled PTX unchanged.
 
 ### 1k staged workspace: no promotion
