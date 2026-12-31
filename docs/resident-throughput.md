@@ -15,6 +15,111 @@ Paired median cost at 8 angles fell 27.08% and 26.77%, at 16 angles 58.10%
 and 58.08%, and at 32 angles 62.50% and 62.55%. These figures exclude generating
 and scoring the bank; they are not default MC or docking speedups.
 
+## Halton initialization and ordered workspace probes (2026-12-31)
+
+`42b3667f` removes a temporary unit-point allocation per Halton pose. CPU 8,
+`rustc -O`, old `f5e487df` vs new sampler, indices 1–1,024, plain and scrambled
+(seed 42), 0/1/4/8/12/16/24/32/58 angles, two series of ten AB/BA pairs after
+warmup. Every generated cohort matched. At eight angles, plain generation
+fell from 138.16 to 105.54 µs per cohort (paired −23.46%; repeat −23.15%);
+scrambled fell from 130.43 to 106.36 µs (−18.17%; repeat −18.90%). The
+standard independent RNG initializer does not use this sampler.
+
+For the isolated four-warp ordered OPT00 experiment with a 256-pair shared
+prefix, compared eight vector/Hessian layouts. Keeping the existing auxiliary
+stride and aligning the five-vector stride to eight floats (`P`) reduced
+sm_120 static stack/spill-store/spill-load to 488/404/1,056 bytes, versus
+512/412/1,144 for F1 and 520/420/1,168 for G1. The bundled baseline is
+624/528/1,280 bytes. `P` requires 4,096 more shared bytes per block than the
+bundled path. The 384-pair version uses 6,144 additional bytes. The 256-pair
+model on the 100k roster at 1,024 chains averages 2,385,380 requested device
+bytes with the existing buckets. This is **not** process VRAM or a timing.
+A repeat generation reproduced the P256 PTX byte-for-byte. No change to
+bundled PTX. Live CUDA numerical, effort, launch and throughput gates remain.
+
+## Live functional checks (2026-12-31, RTX PRO 6000 Blackwell Max-Q)
+
+A first reservation expired after 10,800 seconds without starting a test.
+New leases obtained on CC 12.0, driver 580.196.07. `f5e487df` passed 15
+focused invocations, including three concurrent-stream comparisons in each
+of the library and CLI lanes and a four-replay CR07 prefix receipt (408
+launch groups, 804 comparisons). This does **not** invalidate earlier atomic
+counterexamples or establish the first divergent instruction.
+
+Three ABBA comparisons: `21f0ac80` vs `f5e487df` ordinary ordered and staged
+ordered, plus ordinary vs staged at `f5e487df`. Four fixtures × three seeds,
+17 chains × five proposals, local cap 64, five modes. Every launch had 12
+completed tasks and 60 modes. Effort, poses and all three artifact hashes
+matched per task within each cohort, including cross-comparison replay.
+**Full-chain gate failed** for seeds 42/44/46: 3PTB seed 46 initialized only
+16/17 chains and attempted 80/85 proposals across both builds and mappings.
+Per launch: 203/204 chains, 1,015/1,020 proposals, 77,868 evaluations. Additional
+seeds 47/48/49 gave 204/204, 1,020/1,020 and 79,302, not a replacement for
+the original cohort. No change to retry count or scientific budget.
+
+Isolated F1 and G1 (prefixes 256 and 384, `21f0ac80` host) passed separate
+ABBA comparisons against the original PTX. Each launch checked 480 rows
+(60 synthetic shapes × eight cases, five chains each). Both G1 capacities
+also passed ABBA on nine rebind layouts with two budgets. This covers
+these test shapes, not long-run numerical equivalence, speed, or a release.
+No P-family results are implied by the F1/G1 tests.
+
+A separate 64-distinct-ligand, four-receptor, ordered 1,024×15×128 DB trial
+at `f5e487df` matched 131,062,826 evaluations and output signatures. Ordinary
+vs staged workspace: 27.389 vs 27.316 tasks/s (36.51 vs 36.61 ms/task
+equivalent); sampled process VRAM 1,036 vs 978 MiB. One pair only, not a
+throughput improvement. This uses the bundled PTX, not F1/G1/P.
+
+### 1k staged workspace: no promotion
+
+Same `f5e487df` binary (`16b2a2b6…`) and bundled PTX (`d0a2dd3a…`),
+1,000 distinct prepared ligands × one of four receptors, 1,024×15×128,
+9 requested modes, 3 stored, overlap, **no workspace reuse**. Five ABBA
+blocks, warm-up separate. Every launch: 1,000 completed DB tasks, 3,000
+poses, 2,044,349,731 evaluations, no recovery, clean drain, verified
+PyArrow effort and task signatures. Not full initialization: 1,012,358 of
+1,024,000 chains, 15,185,370 of 15,360,000 proposals, 998,750 local solve
+failures including proposal failures. The 20 launches repeat the same roster.
+
+| Metric (arm medians) | Ordinary ordered | Staged | Median paired change [block 95% CI] |
+|---|---:|---:|---:|
+| Tasks/s | 38.08 | 39.71 | +4.68% [−0.75, +12.62] |
+| Wall seconds | 26.260 | 25.180 | −4.47% [−11.13, +0.76] |
+| Peak estimated workspace bytes | 113,644,128 | 95,658,492 | −15.40% [−17.36, −13.02] |
+| Sampled peak process VRAM MiB | 3,222 | 3,298 | +2.33% [+1.67, +2.64] |
+| Peak RSS MiB | 305.56 | 333.82 | +8.38% [+6.50, +9.93] |
+
+Bootstrap whole four-launch blocks (10,000 draws, seed 20261226), not
+individual tasks. Shared device, 7/10 throughput wins; retain pair 8
+(43.16 vs 26.51 s). Estimated savings did **not** reduce sampled device
+memory. No claim about the allocator cause or a speedup. Ordinary median
+snapshot wait 11.52 s and candidate selection 4.84 s are overlapping stage
+diagnostics, not additive wall time. These runs predate `ddbc8f7c`.
+
+### Screen admission (`db8774da`)
+
+Move the four compatibility strings only when admission succeeds. On
+backpressure the caller retains the unaligned original for retry. Two
+series of ten paired CPU 8 release runs (100,000 prebuilt specs per arm,
+16 per group, preparation failure to release leases outside measurement):
+139.4→97.8 and 148.6→97.3 ns/spec. This is a synthetic admission-only
+measurement, not a material screen speedup. Streaming tests 24 passed;
+CLI screen unit filter 133 passed, one ignored.
+
+## Continuous host scratch (2026-12-31)
+
+`ddbc8f7c` retains at most one start cohort per continuous owner when
+workspace reuse is enabled (at most 1,024 headers and 32 f32 angles each).
+Explicit poses bypass it. A width change or failed setup can discard the
+scratch; DMA reads separate pinned buffers. CPU 6, release, four fixtures,
+seeds 42–105, 1,024 chains, two series of ten AB/BA pairs each against the
+`f5e487df` function, checked start bits. Reused cohorts cost 16.18–21.75%
+less, including avoided disposal. Fresh cohort creation **regressed**
+0.70–2.75% (up to 2.8 µs per cohort), down from 3.91–9.07% in the first
+prototype. These are not GPU or screen measurements. Polling also retains
+pending queue storage in place; query order, error order and the separation
+between polling and resubmission are tested with a wrapped FIFO.
+
 ## Host snapshot timing (CH74)
 
 In a profiled pooled resident run, `resident_wait_snapshot` includes queue
