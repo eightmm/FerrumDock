@@ -46,6 +46,23 @@ recomputed these three 1k comparisons. Candidate SM clocks were higher in
 30/30 pairs (paired medians +1.79%, +2.17%, +2.44% respectively). The
 three samples use the same 1,000-task roster, not independent panels.
 
+`interval-strata1` linked the same 60 finalized manifests by task ID,
+atom/torsion counts and evaluations to `stop-live1` and `tight-live1`.
+The 262 tasks with ≥8 active torsions accounted for 30.4–30.5% of summed
+stock CUDA kernel intervals (arm medians). For those tasks the paired
+change in mean interval was −12.69%, −13.04% and −13.25% respectively
+for `full_exp`, `rankstep` and `cold_diag`; for the other 738 it was
+−12.69%, −13.06% and −13.33%. These concurrent event intervals are not
+wall time or the isolated four-fixture kernel gate. No evidence here for
+limiting the probes to high-torsion ligands.
+
+The high final gradient norm (>100,000× tolerance) share among cap stops
+was higher for ≥8 torsions even within the 161–320 pair band (22.32% vs
+16.46%, 96 vs 294 tasks) and the 321–640 band (35.83% vs 26.45%, 120 vs
+113 tasks). Overall line-search failure shares were similar (5.95% vs
+6.05% of solves). The residual norm is neither a pose-quality measurement
+nor proof of a particular failure mechanism; no budget change.
+
 Additional compound probes, four-fixture CUDA intervals only: `tcold1-live1`
 496.93 → 441.26 ms (−11.25%), `widebase1-live1` 497.18 → 440.88 ms
 (−11.31%), `violgrid1-live1` 497.22 → 455.71 ms (−8.37%), `quarter1-live1`
