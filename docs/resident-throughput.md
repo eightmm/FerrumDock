@@ -70,6 +70,51 @@ vs staged workspace: 27.389 vs 27.316 tasks/s (36.51 vs 36.61 ms/task
 equivalent); sampled process VRAM 1,036 vs 978 MiB. One pair only, not a
 throughput improvement. This uses the bundled PTX, not F1/G1/P.
 
+### Failed initialization, 3PTB seed 46
+
+An isolated dirty `ddbc8f7c` diagnostic read only the failed chains' final
+trial summaries after stream completion. On a single task, replaying retry
+caps 1/2/3/4 isolates each successive failure of zero-based chain 7. Both
+ordered workspace mappings agreed bitwise on each trace, including RNG
+state. All three chunk snapshots preserved the same terminal failure for
+each cap. With the original cap of four, task effort, poses and three
+artifacts matched the prior 12-task run. Earlier caps are diagnostics only.
+
+| Attempt | Status | Evaluations | Iterations | Line-search steps |
+|---:|---|---:|---:|---:|
+| 1 | LineSearchFailed | 19 | 15 | 185 |
+| 2 | LineSearchFailed | 18 | 12 | 180 |
+| 3 | LineSearchFailed | 17 | 14 | 252 |
+| 4 | LineSearchFailed | 40 | 24 | 414 |
+
+No exhausted budget, 94 evaluations, 65 iterations and no MC proposals.
+A line-search step is not necessarily an energy evaluation. These data do
+not distinguish chart rejection, unchanged trials and Armijo failures, and
+do not explain every failed solve in a large screen. No policy change.
+
+### Isolated CUDA event timings: six negative results
+
+Four fixtures, one stream, staged ordered warp-4 OPT00, 1,024 chains, one
+15-proposal chunk, local caps 128 iterations and evaluations. Seed 40 warm
+per fixture; sum seeds 42/44 per process. Five ABBA/BAAB blocks per variant.
+Matched full snapshot hashes (including current and best poses, state,
+RNG and actual effort) across 120 processes. Paired median **increases**
+in event time, not screen wall, with whole-block bootstrap intervals (10k,
+seed 20261226; six unadjusted comparisons):
+
+| Family | 256-pair prefix | 384-pair prefix |
+|---|---:|---:|
+| F1 | +2.60% [2.49, 2.69] | +4.69% [4.60, 4.81] |
+| G1 | +2.70% [2.57, 2.81] | +5.02% [4.83, 5.17] |
+| P | +0.33% [0.25, 0.37] | +2.47% [2.35, 2.54] |
+
+Replay used the recorded A/B arm per launch; the provisional reporter
+incorrectly assumed every four-run block was ABBA. P also passed both
+ABBA edge and rebind comparisons. Its isolated builds failed the stock
+layout assertion (14,476 vs 23,656 bytes). A separate oracle checked the
+intended delta across 2,200 capacity combinations per image, preserving
+the stock assertion for unmodified code. None of the six is promoted.
+
 ### 1k staged workspace: no promotion
 
 Same `f5e487df` binary (`16b2a2b6…`) and bundled PTX (`d0a2dd3a…`),

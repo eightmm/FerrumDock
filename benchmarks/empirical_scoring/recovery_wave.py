@@ -127,6 +127,19 @@ def validate_wave_history(m, count, *, min_live_samples=0):
         require(isinstance(profile, dict), 'invalid resident_workspace_profile')
         idle_peak = profile.get('peak_idle_estimated_bytes')
         require(_is_uint(idle_peak) and idle_peak <= device_budget, 'invalid peak_idle_estimated_bytes')
+        # Older receipts omit the entire group. Retired streams are bounded by
+        # active owner slots, not the wider dynamic staging window.
+        retired_keys = ('peak_retired_count', 'peak_retired_estimated_bytes', 'retired_flushes')
+        if any(key in profile for key in retired_keys):
+            retired, retired_bytes, flushes = (profile.get(key) for key in retired_keys)
+            require(all(_is_uint(value) for value in (retired, retired_bytes, flushes)),
+                    'invalid retired workspace counters')
+            limit = 0
+            if backend == 'cuda' and resident_mc and not ragged_mc:
+                limit = min(stream_limit, max(1, max_inflight - (verify_overlap or 0)))
+            require(retired <= limit and retired_bytes <= device_budget and
+                    bool(retired) == bool(retired_bytes) == bool(flushes),
+                    'retired workspace peak or flush count inconsistent')
     total_ms = None
     if 'total_ms' in m:
         total_ms = m['total_ms']
