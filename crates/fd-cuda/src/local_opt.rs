@@ -696,8 +696,13 @@ impl LocalOptLigandDesc {
     }
 
     pub(crate) fn flatten_joints(&self) -> (Vec<FdTorsionJointU32>, Vec<u32>) {
+        let total_moving: usize = self
+            .joints
+            .iter()
+            .map(|joint| joint.moving_atoms.len())
+            .sum();
         let mut joints = Vec::with_capacity(self.joints.len());
-        let mut moving = Vec::new();
+        let mut moving = Vec::with_capacity(total_moving);
         for joint in &self.joints {
             let offset = moving.len() as u32;
             let len = joint.moving_atoms.len() as u32;
@@ -2024,6 +2029,84 @@ pub(crate) mod tests {
         assert_eq!(block_incident_len(usize::MAX, 0), None);
         assert_eq!(block_incident_len(0, usize::MAX), None);
         assert_eq!(block_incident_len(2, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn flatten_joints_preallocates_exact_moving_capacity_and_preserves_order() {
+        let mut empty = sample_ligand();
+        empty.joints.clear();
+        let (joints, moving) = empty.flatten_joints();
+        assert!(joints.is_empty() && moving.is_empty());
+        assert_eq!((joints.capacity(), moving.capacity()), (0, 0));
+
+        let mut zero_moving = sample_ligand();
+        zero_moving.joints = vec![TorsionJointDesc {
+            parent_atom: 0,
+            child_atom: 1,
+            moving_atoms: Vec::new(),
+        }];
+        let (joints, moving) = zero_moving.flatten_joints();
+        assert_eq!(
+            joints,
+            vec![FdTorsionJointU32 {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_offset: 0,
+                moving_len: 0,
+            }]
+        );
+        assert!(moving.is_empty());
+        assert_eq!((joints.capacity(), moving.capacity()), (1, 0));
+
+        // 10 joints moving 255 atoms total (unpreallocated growth would reallocate to 312).
+        let num_atoms = 40usize;
+        let num_joints = 10usize;
+        let stride = (num_atoms - 2) / num_joints;
+        let mut lig = sample_ligand();
+        lig.atoms = (0..num_atoms)
+            .map(|i| FdLocalOptAtomF32 {
+                ref_x: i as f32 * 1.5,
+                ref_y: (i % 3) as f32 * 0.5,
+                ref_z: (i % 2) as f32 * 0.25,
+                radius: 1.9,
+                type_id: 0,
+                flags: 1,
+                _pad0: 0,
+                _pad1: 0,
+            })
+            .collect();
+        lig.joints = (0..num_joints)
+            .map(|j| {
+                let parent = (j * stride) as u32;
+                let child = parent + 1;
+                TorsionJointDesc {
+                    parent_atom: parent,
+                    child_atom: child,
+                    moving_atoms: (child..num_atoms as u32).collect(),
+                }
+            })
+            .collect();
+        lig.intra_pairs.clear();
+        lig.validate().unwrap();
+
+        let (joints, moving) = lig.flatten_joints();
+        let expected_moving: Vec<u32> = lig
+            .joints
+            .iter()
+            .flat_map(|j| j.moving_atoms.iter().copied())
+            .collect();
+        assert_eq!(joints.len(), num_joints);
+        assert_eq!(moving, expected_moving);
+        assert_eq!(joints.capacity(), joints.len());
+        assert_eq!(moving.capacity(), moving.len());
+        let mut offset = 0u32;
+        for (flat, src) in joints.iter().zip(&lig.joints) {
+            assert_eq!(flat.parent_atom, src.parent_atom);
+            assert_eq!(flat.child_atom, src.child_atom);
+            assert_eq!(flat.moving_offset, offset);
+            assert_eq!(flat.moving_len, src.moving_atoms.len() as u32);
+            offset += flat.moving_len;
+        }
     }
 
     #[test]
