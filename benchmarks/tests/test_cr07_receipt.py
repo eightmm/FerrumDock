@@ -42,3 +42,72 @@ class DiagnosticReceipt(unittest.TestCase):
     def test_failure_keeps_checkpoint_diagnostic(self):
         with self.assertRaisesRegex(ValueError, '10gs seed=44 first differing checkpoint'):
             self.check(['ordinary 10gs seed=44 first differing checkpoint after 1 requested proposals'], code=101)
+
+    def test_exact_harness_and_physical_lines(self):
+        for serial in (False, True):
+            lines = self.fixture(serial, 0)
+            log = ('\r\n' + '\r\n'.join(lines) + '\r\n').encode()
+            self.assertEqual(receipt.verify(log, self.digest, 0, 0)['fixture_comparisons'], 36)
+            for bad in ('..s', '1.2.3s', '.5s', '2.s', '２.00s'):
+                with self.subTest(serial=serial, duration=bad), self.assertRaises(ValueError):
+                    self.check(lines[:-1] + [lines[-1].replace('2.00s', bad)], 0)
+            for separator in ('\v', '\r', '\u2028'):
+                merged = lines[:2] + [separator.join(lines[2:4])] + lines[4:]
+                with self.subTest(serial=serial, separator=separator), self.assertRaises(ValueError):
+                    self.check(merged, 0)
+            with self.assertRaises(ValueError):
+                self.check(lines[:2] + [' ' + lines[2]] + lines[3:], 0)
+            for code in (False, 0.0):
+                with self.assertRaises(ValueError):
+                    self.check(lines, 0, code)
+
+    def test_first_failure_keeps_fresh_replay_and_field(self):
+        lines = self.fixture(serial=True, n=1)
+        marker = 'fresh prefix init_cap=4 proposals=0 replay=1/1'
+        start = lines.index(marker, lines.index(
+            'ordinary sequential vs concurrent one proposal 1hsg: matched through 6 requested proposals'))
+        checkpoint = ('ordinary sequential vs concurrent original chunk 10gs seed=44 '
+                      'first differing checkpoint after 0 requested proposals: '
+                      '(evaluations, iterations, best chain) (953, 256, Some(1)) vs (953, 256, Some(1))')
+        field = 'chain 0 first unequal field cur_total_energy: -4.5940986 vs -4.5972805'
+        failed = lines[:start + 3] + [checkpoint, field, 'left: ...', 'right: ...',
+                                      checkpoint.replace('10gs seed=44', '1hsg seed=45')]
+        with self.assertRaises(ValueError) as error:
+            self.check(failed, 1, 101)
+        message = str(error.exception)
+        self.assertIn(marker, message)
+        self.assertIn(checkpoint, message)
+        self.assertIn(field, message)
+        self.assertNotIn('1hsg seed=45', message)
+        for broken in (failed[:start - 1] + failed[start:],
+                       [s.replace('seed=44', 'seed=42') for s in failed],
+                       [s.replace('after 0 requested', 'after 1 requested') for s in failed]):
+            with self.assertRaises(ValueError) as error:
+                self.check(broken, 1, 101)
+            self.assertNotIn(marker, str(error.exception))
+        failed[1] = failed[1].replace(self.digest, 'b' * 64)
+        with self.assertRaisesRegex(ValueError, 'PTX'):
+            self.check(failed, 1, 101)
+
+    def test_new_fold_does_not_inherit_previous_prefix(self):
+        lines = self.fixture(n=1)
+        start = lines.index('in-loop ordered same seed original chunk 3ptb: '
+                            'matched through 8 requested proposals')
+        checkpoint = ('in-loop ordered same seed original chunk 3ptb seed=42 '
+                      'first differing checkpoint after 8 requested proposals: mismatch')
+        with self.assertRaises(ValueError) as error:
+            self.check(lines[:start] + [checkpoint], 1, 101)
+        self.assertEqual(str(error.exception), checkpoint)
+
+    def test_stepwise_failure_before_other_fixtures_finish(self):
+        lines = self.fixture(n=1)
+        start = lines.index('ordinary sequential vs concurrent one proposal 3ptb: '
+                            'matched through 6 requested proposals')
+        # Rust emits stepwise failures at the checkpoint, before successes
+        # for earlier fixtures that only appear at the final checkpoint.
+        checkpoint = ('ordinary sequential vs concurrent one proposal 10gs seed=44 '
+                      'first differing checkpoint after 1 requested proposals: '
+                      '(evaluations, iterations, best chain) (953, 256, Some(1)) vs (953, 256, Some(1))')
+        with self.assertRaises(ValueError) as error:
+            self.check(lines[:start] + [checkpoint] + lines[start:], 1, 101)
+        self.assertEqual(str(error.exception), checkpoint)

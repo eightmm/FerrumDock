@@ -7,12 +7,13 @@ import re
 
 TEST = 'live_cr07_first_resident_mc_divergence'
 FOLDS = ('ordinary', 'in-loop ordered', 'staged ordered')
+CONCURRENT = ('3ptb', '1stp', '10gs', '1hsg')
 
 
 def schedule(replays):
     if type(replays) is not int or not 0 <= replays <= 32:
         raise ValueError('expected 0 (no prefixes) or 1..32 replays')
-    for names in [('3ptb',), ('1stp',), ('3ptb', '1stp', '10gs', '1hsg')]:
+    for names in [('3ptb',), ('1stp',), CONCURRENT]:
         comparison, steps = ('same seed', 8) if len(names) == 1 else ('sequential vs concurrent', 6)
         for fold in FOLDS:
             def results(kind, count):
@@ -27,30 +28,74 @@ def schedule(replays):
                     yield from results('original chunk', n)
 
 
+def fresh_context(diagnostics, expected, index):
+    # Prefix markers omit fold and fixture. Require the preceding schedule
+    # and the exact fixture, seed and proposal count before attaching one.
+    if index >= len(expected) or diagnostics[:index] != expected[:index]:
+        return None
+    label, _, count = expected[index].partition(': matched through ')
+    if ' original chunk ' not in label:
+        return None
+    fixture_index = CONCURRENT.index(label.split()[-1]) if ' sequential vs concurrent ' in label else 0
+    seed = 42 + fixture_index
+    checkpoint = f'{label} seed={seed} first differing checkpoint after {count}:'
+    if not diagnostics[index].startswith(checkpoint):
+        return None
+    # The initial full chunk in each fold has no marker, even if the
+    # preceding fold finished with a prefix of the same proposal count.
+    marker = index - fixture_index - 1
+    if marker >= 0 and expected[marker].startswith('fresh prefix '):
+        return expected[marker]
+    return None
+
+
+def first_divergence(diagnostics, expected):
+    """Return the first emitted checkpoint, in log order, with its local context."""
+    for i, line in enumerate(diagnostics):
+        if 'first differing checkpoint' in line:
+            prefix = fresh_context(diagnostics, expected, i)
+            details = [prefix, line] if prefix else [line]
+            if i + 1 < len(diagnostics) and re.match(
+                    r'chain [0-9]+ first unequal field ', diagnostics[i + 1]):
+                details.append(diagnostics[i + 1])
+            return '\n'.join(details)
+    return None
+
+
 def verify(data, ptx, replays, exit_code):
-    if not re.fullmatch('[0-9a-f]{64}', ptx):
+    if not isinstance(ptx, str) or not re.fullmatch('[0-9a-f]{64}', ptx):
         raise ValueError('expected a PTX SHA-256 digest')
-    lines = [line.strip() for line in data.decode().splitlines() if line.strip()]
-    divergence = next((line for line in lines if 'first differing checkpoint' in line), None)
+    if type(exit_code) is not int:
+        raise ValueError('expected an integer process exit code')
+    expected = list(schedule(replays))
+    # libtest and eprintln! emit physical lines. splitlines() also splits
+    # vertical tabs and Unicode separators, which can mask damaged records.
+    lines = [line for line in data.decode().replace('\r\n', '\n').split('\n') if line]
+    label = f'test {TEST} ... '
+    header = f'CR07 PTX {ptx}'
+    if len(lines) < 2 or lines[0] != 'running 1 test':
+        divergence = first_divergence(lines, [])
+        if divergence:
+            raise ValueError(f'unverified CR07 log fragment: {divergence}')
+        raise ValueError('incomplete or non-single CR07 process log')
+    if lines[1] not in (header, label + header):
+        raise ValueError('PTX or test identity mismatch')
+    divergence = first_divergence(lines[2:], expected)
     if divergence:
         raise ValueError(divergence)
     if exit_code != 0:
         raise ValueError(f'CR07 process exit {exit_code}')
-    if len(lines) < 4 or lines[0] != 'running 1 test' or not re.fullmatch(
-            r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [\d.]+s',
+    if len(lines) < 4 or not re.fullmatch(
+            r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+            r'[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s',
             lines[-1]):
         raise ValueError('incomplete or non-single CR07 process log')
     # libtest prints the test name before the diagnostic with --test-threads=1,
     # and immediately before the final ok on a parallel harness.
-    label = f'test {TEST} ... '
-    if sum(line.startswith(label) for line in lines) != 1:
-        raise ValueError('unexpected CR07 test identity')
-    lines[1] = lines[1].removeprefix(label)
-    lines[-2] = lines[-2].removeprefix(label)
-    if lines[1] != f'CR07 PTX {ptx}' or lines[-2] != 'ok':
-        raise ValueError('PTX or test completion mismatch')
+    completion = 'ok' if lines[1] == label + header else label + 'ok'
+    if lines[-2] != completion:
+        raise ValueError('CR07 test identity or completion mismatch')
     actual = lines[2:-2]
-    expected = list(schedule(replays))
     if len(expected) != len(actual):
         raise ValueError(f'incomplete or extra diagnostics: {len(actual)} vs {len(expected)}')
     for i, (got, want) in enumerate(zip(actual, expected), 1):
