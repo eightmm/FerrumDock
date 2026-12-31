@@ -141,6 +141,17 @@ Snapshot wait fell 85.36 → 36.84 s, but verification wait rose 6.68 →
 116.41 → 126.76 s. These overlapping stages cannot be added or used to
 infer causality. Keep depth 8 as a performance control, not a new default.
 
+`census-live1`, an isolated `ff2fd164` staged ordered OPT00 diagnostic,
+matched the reference effort, stored poses and artifact signatures for 64
+and 1,000 tasks (64 is a prefix). The 1k run charged 2,044,349,731 calls:
+16,572,880 initial local evaluations and 2,027,776,851 line-search trials.
+665,687,345 trials returned `Some` (32.83% of trials); 1,362,089,506
+returned `None` (66.63% of all calls). This is a bounded evaluator outcome,
+not an MC rejection rate or evidence that all failures were energy rejects.
+First-iteration trials accounted for only 3.65% of all calls. These counters
+require a matching diagnostic host and PTX with extended scratch storage;
+never pair the instrumented kernel with a stock host. No timing inference.
+
 `inflight40-live1`, isolated `ff2fd164` with only the admission ceiling
 raised, used the same experimental executable for both arms. Hold streams
 at 32 and depth at 8; compare 32 vs 40 inflight. The pilot (64 ABBA) and
@@ -150,7 +161,10 @@ The experimental verifier allowed 40 open intents only in B; the product
 limit remains 32. Pending work peaked at 24 vs 32, but throughput was
 25.12 vs 24.62/s (39.81 vs 40.70 ms/task), paired −1.17% [−8.74%, +2.53%],
 5/10 wins. Median per-run mean search time rose from 731 to 1,047 ms.
-The shared device showed about 76,000 MiB in use versus 1,046/1,154 MiB
+The median per-run mean DtoH event interval increased from 55.7 to
+93.5 ms. This measures device time from the kernel end event to snapshot
+ready, including scheduling waits and gaps, not just copy service. The
+shared device showed about 76,000 MiB in use versus 1,046/1,154 MiB
 sampled process peaks (medians). Control throughput ranged 20.63–39.57/s;
 these rates are not comparable to the separate 100k run. No promotion.
 
