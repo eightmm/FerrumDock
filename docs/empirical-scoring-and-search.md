@@ -321,6 +321,27 @@ New release binary SHA-256: `dfe322006aed732f2c39f54cea08181f97419f043cfc90dbc9f
 | External comparators (Protenix-Dock, Uni-Dock) | Not installed on host | — | — | **BLOCKED** |
 | 10k–100k distinct ligand screens and soak | CPU recovery controls | `58cd8dc2`, RTX PRO 6000 Blackwell Max-Q, four alternating receptors, ordered opt00 1024×15×128: 35.98/36.05 tasks/s with overlap; separate 1024×24×128 100k run lasted 4064.97 s | Single device | [Historical measurements](validation-waves.md), not empirical throughput or current-SHA qualification. RSS grew; 6h and per-wave qualification tracked [separately](review-7ff794cc.md). |
 
+### Historical PB2 rematch by flexibility (2027-01-01)
+
+With the original prepared manifest, per-task directories and a local v2
+leakage audit, reproduce the aggregate counts with:
+
+```sh
+python3 -B benchmarks/empirical_scoring/pb2_effort_strata.py \
+  --leakage-audit "$LEAKAGE_JSON" --out "$NEW_CSV"
+```
+
+The archived 308 targets × 3 seeds × 7 arms yielded 6,468 matched task
+manifests. The 42 aggregate rows agreed with an independent tally on 13
+fields each. Full-cohort counts include five unresolved identities as misses.
+The strict intersection in this audit contained 182 targets; on G0 the
+93 with ≥8 active torsions reached Top-9 in 69.89% of trials vs 87.64% for
+the other 89. These are historical labels, not recomputed RMSDs, independent
+blind results or matched-effort comparisons. The tool checks roster and
+intersection consistency but does not recompute alignments or chemistry.
+Initialization/proposal failure splits are blank for torsion-bank starts;
+the random-start retry policy does not apply to those arms.
+
 ### Reproduction Commands
 
 ```sh
