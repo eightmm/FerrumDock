@@ -6265,6 +6265,26 @@ fn flush_retired<W>(pending: &mut Vec<(u64, W)>, pool: &mut ResidentPool) {
     pool.record("resident_ws_drop", start);
 }
 
+// Inspect the final pool, not the pre-insertion byte subtotal used to choose
+// evictions. A returned workspace can put the retired queue over budget.
+fn retired_over_budget<W>(
+    active: u64,
+    idle: &[IdleWorkspace<W>],
+    pending: &[(u64, W)],
+    budget: u64,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    let retired = pending
+        .iter()
+        .fold(0u64, |n, (bytes, _)| n.saturating_add(*bytes));
+    retired > budget / 4
+        || idle.iter().fold(active.saturating_add(retired), |n, e| {
+            n.saturating_add(e.bytes)
+        }) > budget
+}
+
 fn retire_workspace<W>(
     pending: &mut Vec<(u64, W)>,
     pool: &mut ResidentPool,
@@ -6419,11 +6439,13 @@ impl ContinuousResident {
     ) {
         if !pool.enabled {
             self.retire(pool, bytes, ws);
-            let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
-            let active = self.active_ws_bytes();
             if self.slots.is_empty()
-                || drop_bytes > total_ws_budget_bytes / 4
-                || active.saturating_add(drop_bytes) > total_ws_budget_bytes
+                || retired_over_budget(
+                    self.active_ws_bytes(),
+                    &pool.idle,
+                    &self.pending_drop,
+                    total_ws_budget_bytes,
+                )
             {
                 self.flush_pending_drop(pool);
             }
@@ -6490,12 +6512,13 @@ impl ContinuousResident {
                 pool.workspace_profile.idle_discards += 1;
             }
         }
-        let drop_bytes: u64 = self.pending_drop.iter().map(|(b, _)| *b).sum();
-        if !self.pending_drop.is_empty()
-            && (self.slots.is_empty()
-                || drop_bytes > total_ws_budget_bytes / 4
-                || active.saturating_add(idle_bytes).saturating_add(drop_bytes)
-                    > total_ws_budget_bytes)
+        if self.slots.is_empty()
+            || retired_over_budget(
+                active,
+                &pool.idle,
+                &self.pending_drop,
+                total_ws_budget_bytes,
+            )
         {
             self.flush_pending_drop(pool);
         }

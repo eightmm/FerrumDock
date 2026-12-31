@@ -110,6 +110,22 @@ fn retired_workspaces_are_count_bounded_even_under_a_roomy_byte_budget() {
 }
 
 #[test]
+fn retirement_uses_post_return_pool_even_when_retired_bytes_are_small() {
+    let pending = [(2, ())];
+    let returned = [IdleWorkspace {
+        bytes: 5,
+        storage: ResidentWorkspaceStorage::Ordered,
+        workspace: (),
+    }];
+    assert!(!retired_over_budget(5, &[], &pending, 11));
+    assert!(retired_over_budget(5, &returned, &pending, 11));
+    assert!(!retired_over_budget(5, &returned, &pending, 12));
+    assert!(retired_over_budget(1, &[], &pending, 7));
+    assert!(!retired_over_budget(1, &[], &pending, 8));
+    assert!(!retired_over_budget(5, &returned, &[], 9));
+}
+
+#[test]
 fn idle_workspace_selection_never_crosses_staging_modes() {
     let entry = |bytes, storage, staged| IdleWorkspace {
         bytes,
