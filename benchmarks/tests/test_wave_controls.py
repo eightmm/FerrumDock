@@ -110,8 +110,8 @@ class WaveControls(unittest.TestCase):
                     dest.mkdir(parents=True)
                     (dest/'batch_manifest.json').write_text(json.dumps(dict(stage_profile_ms=dict(selection))))
 
-            def fake_compare(folder, binaries, reader, sz, *, reference=None, staged_trial=False):
-                self.assertFalse(staged_trial)
+            def fake_compare(folder, binaries, reader, sz, *, reference=None, staged_trial=False, reuse_trial=False):
+                self.assertFalse(staged_trial or reuse_trial)
                 if reference is not None:
                     reference.setdefault('science', (dict(roster='r'), {}, (dict(calls=1),), dict(base='a', candidate='b')))
                 return json.loads(json.dumps(reports[folder]))
@@ -230,6 +230,49 @@ class WaveControls(unittest.TestCase):
                     (root/'candidate.json').write_text(json.dumps(dict(proof, **change)))
                     with self.subTest(change=change), self.assertRaises(ValueError):
                         compare_builds(*args, staged_trial=True)
+
+    def test_reuse_trial_keeps_ordered_mapping_and_requires_one_axis(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root/'fd'
+            exe.write_bytes(b'fd')
+            revision = 'a' * 40
+            identity = dict(binary=digest(exe), multi=True, ptx='ptx')
+            for arm in ('base', 'candidate'):
+                folder = root/arm
+                (folder/'1').mkdir(parents=True)
+                (folder/'warm').mkdir()
+                reuse = arm == 'candidate'
+                batch = dict(configuration=dict(reuse_workspaces=reuse), stage_timing_ms=dict(prepare_ms_total=1))
+                for name in ('1', 'warm'):
+                    (folder/name/'batch_manifest.json').write_text(json.dumps(batch))
+                flags = ['--ordered-pair-gradients'] + (['--reuse-workspaces'] if reuse else [])
+                (folder/'plan.json').write_text(json.dumps(dict(flags=flags, inputs={}, script='s')))
+                record = dict(build=[revision, False], embedded_clean_revision=True)
+                proof = dict(reports=[record], expected_revision=revision, verifier='v',
+                             oom_recovery_allowed=False, warm_batch_verified=True,
+                             warm_batch_sha256=digest(folder/'warm/batch_manifest.json'))
+                (root/(arm+'.json')).write_text(json.dumps(proof))
+
+            def inspected(folder, reader, size, overlap, *, override):
+                self.assertEqual(override, {'reuse_workspaces': True} if folder.name == 'candidate' else None)
+                return identity.copy(), {'id': (dict(total_evaluations=2),)}, dict(wall_ms=1, throughput=1000)
+
+            args = (root, dict(base=exe, candidate=exe), None, 1)
+            with patch('compare_reuse.inspect', side_effect=inspected), \
+                    patch('compare_reuse.validate_receipt', return_value={}) as receipt:
+                report = compare_builds(*args, reuse_trial=True)
+                self.assertTrue(report['reuse_workspace_trial'])
+                self.assertTrue(all(c.kwargs['staged'] is False for c in receipt.call_args_list))
+                with self.assertRaises(ValueError):
+                    compare_builds(*args, reuse_trial=True, staged_trial=True)
+                warm = root/'candidate/warm/batch_manifest.json'
+                warm.write_text(json.dumps(dict(configuration=dict(reuse_workspaces=False))))
+                proof['warm_batch_sha256'] = digest(warm)
+                (root/'candidate.json').write_text(json.dumps(proof))
+                with self.assertRaisesRegex(ValueError, 'warm'):
+                    compare_builds(*args, reuse_trial=True)
 
     def test_ordered_switches_match_screen_writer(self):
         plain = dict(ordered_pair_gradients=True, cuda_mapping='ordered-pair-warp4-per-chain',

@@ -104,7 +104,7 @@ def validate_wave_history(m, count, *, min_live_samples=0):
                 'mismatched max_inflight_per_device')
     verify_overlap = cfg.get('verify_overlap')
     if verify_overlap is not None:
-        require(_is_pos_int(verify_overlap), 'invalid verify_overlap')
+        require(_is_pos_int(verify_overlap) and verify_overlap < max_inflight, 'invalid verify_overlap')
     if backend == 'cuda' and resident_mc and not ragged_mc:
         stream_limit = cfg.get('resident_stream_limit')
         require(_is_pos_int(stream_limit), 'missing resident_stream_limit')
@@ -134,9 +134,17 @@ def validate_wave_history(m, count, *, min_live_samples=0):
             retired, retired_bytes, flushes = (profile.get(key) for key in retired_keys)
             require(all(_is_uint(value) for value in (retired, retired_bytes, flushes)),
                     'invalid retired workspace counters')
+            attempts, failures = profile.get('fresh_attempts'), profile.get('fresh_failures')
+            require(backend == 'cuda' and resident_mc and not ragged_mc and
+                    _is_uint(attempts) and _is_uint(failures) and failures <= attempts,
+                    'invalid retired workspace construction counts')
+            # One flush reached the peak; each other flush dropped at least one
+            # distinct workspace. Rebinding never constructs a new workspace.
+            require(retired + max(0, flushes - 1) <= attempts - failures,
+                    'retired more workspaces than successfully constructed')
             limit = 0
-            if backend == 'cuda' and resident_mc and not ragged_mc:
-                limit = min(stream_limit, max(1, max_inflight - (verify_overlap or 0)))
+            if cfg.get('ordered_pair_gradients') is True or _is_pos_int(cfg.get('opt01_history')):
+                limit = min(stream_limit, max_inflight - (verify_overlap or 0))
             require(retired <= limit and retired_bytes <= device_budget and
                     bool(retired) == bool(retired_bytes) == bool(flushes),
                     'retired workspace peak or flush count inconsistent')

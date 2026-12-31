@@ -2,6 +2,44 @@
 
 Scope: Linux NVIDIA, native FP32 Vina, ordered resident independent MC, OPT00 dense BFGS/Armijo. Not the FP64 Vina reference. No change to scoring, chains, iteration caps, accepted step order, seeds, clustering, ranking or output precision. Do not promote the experimental ordered path to the default. Scale ceiling: 100,000 unique ligands.
 
+## Bounded retirement and actual work (2026-12-31)
+
+Same four-receptor ordered 1k workload as below. Each comparison used five
+ABBA blocks, ten pairs, no reuse. Shared RTX PRO 6000 Blackwell Max-Q.
+Values are marginal medians; paired deltas and 95% whole-block bootstrap
+intervals use the individual pairs (10,000 resamples, seed 20261226).
+
+| Comparison | Tasks/s | Paired throughput delta | Sampled process VRAM peak (MiB) | RSS peak (MiB) |
+|---|---:|---:|---:|---:|
+| `21f0ac80` → `f5e487df` | 39.31 → 40.30 | +0.13% [−20.31, +3.50] | 3232 → 3232 | 308 → 308 |
+| `5d6fcfbc` → `c14ff2aa` | 40.27 → 38.43 | −3.58% [−17.17, −1.36] | 3232 → 811 | 308 → 206 |
+
+The first comparison does not establish a screen speedup. In the second,
+retirement now flushes at the active-slot bound on every eviction path;
+a synthetic 16-slot reproduction previously retained 429 workspaces. All
+ten candidate launches peaked at 16 retired workspaces and flushed 63 times;
+`resident_ws_drop` rose from 354 to 3007 ms. This is a memory/speed tradeoff,
+not proof that the entire wall delta is due to freeing buffers. The second
+comparison also includes the host admission change. No slow arms excluded.
+Use `compare_reuse.py ... --reuse-workspace-trial` to isolate idle reuse on
+one clean binary, not to simultaneously switch the staged layout.
+
+Replayed all 60 databases from these and the staged comparison below. Every
+launch had identical per-task effort, ranked poses and artifact hashes. These
+are repeated runs of 1,000 tasks, not 60,000 independent ligands. **All 1,000
+tasks wrote results and all had some chain shortfall.** 11,642 chains did not
+initialize (1–57 per task), hence 174,630 missing proposals. Of 998,750 failed
+solves, 375,152 were initialization failures and 623,598 proposal failures.
+Among the 262 tasks with ≥8 torsions, 3,068 chains did not initialize. This
+is not an accuracy panel or a diagnosis of individual solver terminations.
+
+`verify_scale.py` checks the ordinary unbudgeted random-start MC accounting:
+initialization attempts = total solves minus completed proposals; subtract
+initialized chains to get failed initialization solves. Every initialized
+chain must attempt every step. The four-attempt limit gives aggregate bounds
+only; a receipt cannot prove each chain's retry history. Do not apply these
+identities to cooperative, energy-only, budgeted or explicit-start runs.
+
 ## Torsion-bank selection (opt-in CPU stage, 2026-12-31)
 
 Against `f5e487df`, compare the original and candidate Rust selection functions

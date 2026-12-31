@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compare_engines import digest, atomic_json
 from run_throughput_bench import require
+from scale_effort import decompose_effort
 
 
 def verify_roster(source, tasks, plan, fixtures):
@@ -145,11 +146,17 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
     require(cuda['device_ordinal'] == 0 and cuda['ptx_source'] == 'rust-bundled' and
             cuda['kernel_mapping'] == c['cuda_mapping'] == mapping and
             c['optimizer'] == 'opt00' and c['search_execution'] == 'resident-mc' and
+            c.get('search_strategy') == 'mc-chains@1' and c.get('init_sampler', 'random') == 'random' and
+            c.get('search_evaluation_budget') is None and
             m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
     require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, steps, 128)
             and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 1024 * steps
             and e['num_modes_requested'] == 9 and e['num_modes_written'] == row['modes_written'] == 3
             and row['total_evaluations'] == e['total_evaluations'] > 0, f'{key}: budget mismatch')
+    try:
+        decompose_effort(e, steps)
+    except ValueError as error:
+        raise ValueError(f'{key}: {error}') from error
     require(len(m['artifacts']) == 3, f'{key}: artifact count')
     files = {a['path']: a for a in m['artifacts']}
     for name in ('poses.sdf', 'poses.pdbqt', 'scores.tsv'):
@@ -372,6 +379,7 @@ def main(argv=None):
         reports.append(rec)
     atomic_json(args.out, dict(pyarrow=pyarrow.__version__, binary=plan['binary'], ptx=kernel,
                                library=plan['library'], verifier=digest(__file__), reports=reports,
+                               effort_validator=digest(Path(__file__).with_name('scale_effort.py')),
                                multi=multi, source_verified=bool(args.source),
                                oom_recovery_allowed=args.allow_oom_recovery,
                                expect_staged_opt00_workspace=args.expect_staged_opt00_workspace,

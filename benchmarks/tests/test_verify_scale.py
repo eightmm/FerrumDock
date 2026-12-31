@@ -32,13 +32,15 @@ def result_row(mapping):
         artifacts=[dict(path=name, bytes=len(data), sha256=hashlib.sha256(data.encode()).hexdigest())
                    for name, data in files.items()],
         configuration=dict(seed=7, backend='cuda', cuda_mapping=mapping, optimizer='opt00',
-                           search_execution='resident-mc', exhaustiveness=1024,
+                           search_execution='resident-mc', search_strategy='mc-chains@1', exhaustiveness=1024,
                            mc_steps_per_chain=15, local_max_evaluations=128),
         cuda_execution=dict(ptx_sha256='ptx', device_ordinal=0, ptx_source='rust-bundled',
                             kernel_mapping=mapping),
         build=dict(executable_sha256='binary', source_revision=None, source_dirty=None),
         objective=dict(scorer='vina-pair-reference'),
-        effort=dict(chains_requested=1024, mc_proposals_requested=15360,
+        effort=dict(chains_requested=1024, chains_completed=1023, mc_proposals_requested=15360,
+                    mc_proposals_completed=15345, total_local_solves=16372, energy_only_evaluations=0,
+                    converged_local_solves=0, truncated_local_solves=16368, failed_local_solves=4,
                     num_modes_requested=9, num_modes_written=3, total_evaluations=20000))
     return dict(task_id='t', status='completed', failure_kind=None, best_score=-3,
                 modes_written=3, total_evaluations=20000, manifest_json=json.dumps(manifest),
@@ -123,6 +125,22 @@ def run_cli(root, library, ptx, row, extra_args=(), out_name='report.json'):
 
 
 class VerifyScaleWorkspace(unittest.TestCase):
+    def test_validate_rejects_false_effort_and_wrong_start_policy(self):
+        for mapping in (ORDERED, STAGED):
+            for group, key, value in [('configuration', 'init_sampler', 'halton'),
+                                      ('configuration', 'search_evaluation_budget', 20000),
+                                      ('configuration', 'search_strategy', 'other'),
+                                      ('effort', 'mc_proposals_completed', 15360),
+                                      ('effort', 'chains_completed', 1024),
+                                      ('effort', 'failed_local_solves', 0)]:
+                row = result_row(mapping)
+                manifest = json.loads(row['manifest_json'])
+                manifest[group][key] = value
+                row['manifest_json'] = json.dumps(manifest)
+                with self.subTest(mapping=mapping, key=key), self.assertRaises(ValueError):
+                    verify_scale.validate(row, dict(seed=7), 'binary', 'ptx',
+                                          expect_staged_opt00_workspace=mapping == STAGED)
+
     def test_batch_requires_exact_flags_and_mapping(self):
         for staged in (False, True):
             config = batch_config(staged)

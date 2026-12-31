@@ -148,7 +148,9 @@ class WaveHistoryValidatorTests(unittest.TestCase):
 
     def test_retired_workspace_profile_is_atomic_and_bounded_by_owner_slots(self):
         m = make_manifest('cuda')
+        m['configuration']['ordered_pair_gradients'] = True
         profile = m['resident_workspace_profile']
+        profile.update(fresh_attempts=48, fresh_failures=1)
         fields = dict(peak_retired_count=16, peak_retired_estimated_bytes=80_000_000, retired_flushes=32)
         profile.update(fields)
         validate_wave_history(m, 600)
@@ -164,11 +166,23 @@ class WaveHistoryValidatorTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, 'retired'):
                 validate_wave_history(m, 600)
         profile.update(fields)
+        profile['fresh_failures'] = 2
+        with self.assertRaisesRegex(ValueError, 'retired'):
+            validate_wave_history(m, 600)
+        profile['fresh_failures'] = 1
+        m['configuration']['ordered_pair_gradients'] = False
+        with self.assertRaisesRegex(ValueError, 'retired'):
+            validate_wave_history(m, 600)
+        m['configuration']['opt01_history'] = 5
+        validate_wave_history(m, 600)
         m['configuration']['resident_stream_limit'] = 8
         with self.assertRaisesRegex(ValueError, 'retired'):
             validate_wave_history(m, 600)
         profile.update(dict.fromkeys(fields, 0))
         validate_wave_history(m, 600)
+        m['configuration']['verify_overlap'] = 32
+        with self.assertRaisesRegex(ValueError, 'verify_overlap'):
+            validate_wave_history(m, 600)
 
     def test_accepts_exit_only_when_fresh_within_interval_and_without_resume_key(self):
         m = make_manifest('cpu', count=256, reused=0)
