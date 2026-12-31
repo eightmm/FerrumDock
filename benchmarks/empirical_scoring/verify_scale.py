@@ -48,7 +48,28 @@ def check_inputs(m, task, summary, library, receptors):
             and m['box']['size_angstrom'] == box['size'], f'{key}: receptor or physical box')
 
 
-def validate(row, task, binary, kernel, steps=15):
+def ordered_mapping(expect_staged_opt00_workspace):
+    require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
+    if expect_staged_opt00_workspace:
+        return 'ordered-pair-staged-opt00-warp4-per-chain'
+    return 'ordered-pair-warp4-per-chain'
+
+
+def check_batch_mapping(batch, expect_staged_opt00_workspace):
+    mapping = ordered_mapping(expect_staged_opt00_workspace)
+    # The screen writer emits trial flags in configuration and only counters in batches.
+    config = batch.get('configuration')
+    require(isinstance(config, dict), 'missing or invalid batch configuration')
+    require(config.get('ordered_pair_gradients') is True, 'expected ordered_pair_gradients')
+    if expect_staged_opt00_workspace:
+        require(config.get('staged_opt00_workspace') is True, 'expected staged_opt00_workspace')
+    else:
+        require('staged_opt00_workspace' not in config, 'unexpected staged_opt00_workspace')
+    require(config.get('cuda_mapping') == mapping, 'wrong batch cuda_mapping')
+
+
+def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspace=False):
+    mapping = ordered_mapping(expect_staged_opt00_workspace)
     key = row['task_id']
     m = json.loads(row['manifest_json'])
     c, e, build = m['configuration'], m['effort'], m['build']
@@ -59,7 +80,7 @@ def validate(row, task, binary, kernel, steps=15):
             f'{key}: execution identity')
     cuda = m['cuda_execution']
     require(cuda['device_ordinal'] == 0 and cuda['ptx_source'] == 'rust-bundled' and
-            cuda['kernel_mapping'] == c['cuda_mapping'] == 'ordered-pair-warp4-per-chain' and
+            cuda['kernel_mapping'] == c['cuda_mapping'] == mapping and
             c['optimizer'] == 'opt00' and c['search_execution'] == 'resident-mc' and
             m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
     require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, steps, 128)
@@ -130,6 +151,7 @@ def parse_oom_counters(container, label='batch manifest'):
     require(isinstance(container, dict), f'invalid {label}')
     batches = container.get('batches')
     require(isinstance(batches, dict), f'missing or invalid batches summary in {label}')
+    require('staged_opt00_workspace' not in batches, f'misplaced staged_opt00_workspace in {label}')
     require('workspace_oom_splits' in batches, f'missing workspace_oom_splits in {label}')
     splits = batches['workspace_oom_splits']
     require(type(splits) is int and splits >= 0, f'invalid workspace_oom_splits in {label}')
@@ -159,7 +181,7 @@ def check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
 
 
 def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15,
-           expected_revision=None, allow_oom_recovery=False):
+           expected_revision=None, allow_oom_recovery=False, *, expect_staged_opt00_workspace=False):
     import pyarrow.parquet as pq
     manifest = root/f'{size}.json'
     require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
@@ -173,6 +195,7 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
         record = restart_record(restart, record, binary)
         directory = restart/'resumed'
     batch = json.loads((directory/'batch_manifest.json').read_text())
+    check_batch_mapping(batch, expect_staged_opt00_workspace)
     splits, exact_retries = check_oom_counters(
         batch,
         allow_oom_recovery=allow_oom_recovery,
@@ -191,7 +214,8 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
         block.validate(full=True)
         for row in block.to_pylist():
             task = by_id.pop(row['task_id'])
-            m, revision, dirty = validate(row, task, binary, kernel, steps)
+            m, revision, dirty = validate(row, task, binary, kernel, steps,
+                                          expect_staged_opt00_workspace=expect_staged_opt00_workspace)
             summary = summaries[task['task_id']]
             e = m['effort']
             check_inputs(m, task, summary, library, receptors)
@@ -226,11 +250,15 @@ def main(argv=None):
     p.add_argument('--fixtures', type=Path, help='pdb_complexes directory used to assign receptor paths')
     p.add_argument('--restart', type=Path, help='check recovered output against the original single-size plan')
     p.add_argument('--expected-revision', help='require exact full Git SHA and clean provenance on every measured row')
+    p.add_argument('--expect-staged-opt00-workspace', action='store_true',
+                   help='require staged OPT00 workspace in each measured batch and its ordered CUDA mapping on every row')
     p.add_argument('--allow-oom-recovery', action='store_true',
                    help='allow nonzero workspace_oom_splits or workspace_oom_exact_retries for intentional recovery/replay')
     args = p.parse_args(argv)
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
+    if args.expect_staged_opt00_workspace:
+        require(plan['sizes'], 'staged OPT00 workspace verification needs measured rows')
     if args.expected_revision is not None:
         check_revision_format(args.expected_revision, 'invalid expected revision')
         require(args.source and plan['sizes'], 'revision gate needs source and measured rows')
@@ -269,7 +297,8 @@ def main(argv=None):
             verify_roster(source, tasks, plan, fixtures)
     for size, record in zip(plan['sizes'], records[1:], strict=True):
         rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps,
-                     args.expected_revision, allow_oom_recovery=args.allow_oom_recovery)
+                     args.expected_revision, allow_oom_recovery=args.allow_oom_recovery,
+                     expect_staged_opt00_workspace=args.expect_staged_opt00_workspace)
         if args.restart:
             rec['restart_summary_sha256'] = digest(args.restart/'summary.json')
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)
@@ -278,6 +307,7 @@ def main(argv=None):
                                library=plan['library'], verifier=digest(__file__), reports=reports,
                                multi=multi, source_verified=bool(args.source),
                                oom_recovery_allowed=args.allow_oom_recovery,
+                               expect_staged_opt00_workspace=args.expect_staged_opt00_workspace,
                                expected_revision=args.expected_revision,
                                plan_sha256=digest(args.root/'plan.json'),
                                records_sha256=digest(args.root/'verified.jsonl')))

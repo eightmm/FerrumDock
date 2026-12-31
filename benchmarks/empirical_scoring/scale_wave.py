@@ -25,7 +25,8 @@ OVERRIDES = {
     'streams': ('--resident-streams', 'resident_stream_limit', 1),
     'verify_overlap': ('--verify-overlap', 'verify_overlap', 1),
 }
-SWITCHES = {'reuse_workspaces': '--reuse-workspaces', 'dynamic_slots': '--dynamic-slots'}
+SWITCHES = {'reuse_workspaces': '--reuse-workspaces', 'dynamic_slots': '--dynamic-slots',
+            'staged_opt00_workspace': '--staged-opt00-workspace'}
 # verify_overlap has no fixed list: its range depends on max-inflight.
 OVERRIDE_CHOICES = {'device_budget_mib': (4096, 8192, 16384), 'max_inflight': (4, 8, 16, 32),
                     'streams': (16, 32, 64, 128)}
@@ -155,6 +156,10 @@ def check_override_receipt(configuration, override):
     (name, value), = override.items()
     if name in SWITCHES:
         require(value is True and configuration.get(name) is True, f'missing switch: {name}')
+        if name == 'staged_opt00_workspace':
+            require(configuration.get('ordered_pair_gradients') is True and
+                    configuration.get('cuda_mapping') == 'ordered-pair-staged-opt00-warp4-per-chain',
+                    'wrong staged OPT00 workspace mapping')
         return
     _, key, scale = OVERRIDES[name]
     require(type(configuration.get(key)) is int and configuration[key] == value * scale, f'override not recorded in manifest: {key}')

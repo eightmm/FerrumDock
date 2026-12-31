@@ -56,6 +56,20 @@ class ScaleWaveOverrides(unittest.TestCase):
         with self.assertRaises(ValueError):
             execution_flags(*MULTI_OVERLAP,override={'reuse_workspaces':True,'dynamic_slots':True})
 
+    def test_staged_workspace_is_a_single_ordered_storage_axis(self):
+        name = 'staged_opt00_workspace'
+        for mode in MODES:
+            self.assertEqual(changed(mode, name, True), {'--staged-opt00-workspace': True})
+        cfg = {name: True, 'ordered_pair_gradients': True,
+               'cuda_mapping': 'ordered-pair-staged-opt00-warp4-per-chain'}
+        check_override_receipt(cfg, {name: True})
+        for field, value in [(name, 1), ('ordered_pair_gradients', 1),
+                             ('cuda_mapping', 'ordered-pair-warp4-per-chain')]:
+            with self.assertRaises(ValueError):
+                check_override_receipt({**cfg, field: value}, {name: True})
+        with self.assertRaises(ValueError):
+            execution_flags(*MULTI_OVERLAP, override={name: True, 'reuse_workspaces': True})
+
     def test_cli_limits_reject_without_adjusting_other_axes(self):
         bad = [('max_inflight', v) for v in (4, 8, 16, 64)]
         bad += [('streams', v) for v in (8, 64, 128)]
