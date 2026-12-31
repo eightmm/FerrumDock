@@ -23,6 +23,41 @@ identity reset. None reaches the 15% kernel-time gate. Fixture agreement
 does not prove general FP32 equivalence, sustained speed or atomic-path
 determinism. No bundled kernel or default change.
 
+`factor-live1` isolated two parts of the earlier radial compound, keeping
+stock `3 * num_pairs` staging pitch. Each variant was compared to stock
+on the four-fixture single-stream protocol, ten paired wins each. Median
+paired kernel time changes (five-block bootstrap, unadjusted):
+
+| Variant | Median summed time, ms | Paired change [95% interval] |
+| --- | ---: | ---: |
+| `layout_only` | 497.22 → 485.00 | −2.39% [−2.55, −2.30] |
+| `radius_only` | 497.07 → 491.18 | −1.20% [−1.31, −1.18] |
+| `layout_radius` | 497.52 → 475.59 | −4.35% [−4.69, −4.27] |
+
+Layout includes BFGS scratch reuse, norm and dot changes. Radius includes
+explicitly rounded replay, not just a storage change. Full-state hashes
+matched; neither the separate effects nor their sum predict screen wall.
+The combined change ranged from −2.51% on 1hsg to −9.84% on 3ptb.
+
+`pair-host1` checked the extracted `full_exp` pair code against stock on
+3,600,000 CPU cases: default Vina weights, replay guard edges and synthetic
+finite weights (not necessarily CLI-admissible). Both used the radius FMA
+order seen in emitted PTX and host `exp2` in place of `ex2.approx`. Status,
+energy bits and validity agreed, including 300,000 singular cases and 6,276
+nonfinite outputs. Among valid pairs, nonzero decisions agreed, 2,102,439
+nonzero replays matched component bits, and 3,293,654 finite pair floors
+had no violations. Replacing the stock radius with unfused host arithmetic
+changed energy bits in 38,657 cases: a sensitivity control, **not** a GPU
+mismatch. This does not test warp sums, device exponentials or JIT output.
+
+`pair-guards1` separately checked the support predicates and emulated lane
+stride and XOR reduction on the host. Negative repulsion, unsupported
+profile and nonfinite lower bounds disabled pruning. All 3,888 synthetic
+ramp/FMA and 972 fast-path edge checks passed. Five deliberately broken
+variants were rejected (repulsion, profile, overflow, rounding toward
+negative infinity and derivative magnitude). These are private diagnostic
+tests, not coverage of a production pruning path.
+
 `dexp2-scale1` tested `full_exp` end to end with four receptors, depth 8,
 workspace reuse on and staged-only workspace off. After 32-task AB warmup
 and 64-task ABBA, five crossover blocks of 1,000 tasks gave 45.50 → 50.82
@@ -32,6 +67,15 @@ rows matched reference effort, pose and artifact signatures; each 1,000
 had 2,044,349,731 evaluations and 3,000 stored poses. SM clocks were
 higher for the candidate in all ten pairs. This is a same-roster repeat,
 not 20,320 distinct ligands or a clock-controlled sustained result.
+
+`re10-dexp2` extended `full_exp` to 10k ABBA after separate 32-task
+pilots. Rates were 48.16, 54.09, 54.09, 47.93 tasks/s; median 48.04 →
+54.09/s (20.81 → 18.49 ms/task amortized), paired +12.58% (+12.30%,
++12.86%; two pairs, no confidence interval). Snapshot wait fell 18.85%;
+selection rose 1.33%. All 40,064 rows matched reference signatures. Each
+10k run completed 20,447,882,825 evaluations with 30,000 stored poses and
+zero failures. Intent sync averaged 5.08–5.15 ms/call, but median SM clocks
+were 1,987, 2,025, 2,032, 1,995 MHz. Not a sustained-speed qualification.
 
 `rankstep1-scale1` used the same protocol against stock. Reference
 signatures matched across 20,320 rows. At 1,000 tasks: 45.44 → 51.00
@@ -69,8 +113,16 @@ Additional compound probes, four-fixture CUDA intervals only: `tcold1-live1`
 497.18 → 441.84 ms (−11.05%). Each won ten paired intervals vs stock;
 none cleared the 15% gate. No single-change attribution.
 
-`recovery-timing2` linked all 60 measured runs above to finalized batch
-manifest digests. Across the six arm medians, intent sync took 5.06–5.22
+`tcold1-scale1` extended `bound_cold` to 1k × 20 with the same ordered
+reuse configuration. All 20,320 task rows including pilot and check runs
+matched the reference. Median 45.98 → 51.96 tasks/s (21.75 → 19.25 ms/task
+amortized); paired +12.97% [12.12, 13.64], 10/10 wins. Snapshot wait fell
+17.14%, selection fell 1.76% and concurrent CUDA kernel intervals fell
+11.80%. SM clocks were higher on B in all ten pairs. This is a separate
+comparison to stock, not evidence that it beats the other compounds.
+
+`recovery-timing2` linked the 60 measured `full_exp`, `rankstep` and
+`cold_diag` runs to finalized batch manifest digests. Across the six arm medians, intent sync took 5.06–5.22
 ms/task on the verification worker, but the owner's verification wait was
 only 0.024–0.037 ms/task. This does not bound contention elsewhere.
 Writer commit acknowledgement took 2.62–2.72 ms/task with 3.96–4.01 tasks
@@ -103,6 +155,15 @@ iterations 266,103 vs 266,062; best feasible chain remained 102. This
 is one outlying launch, not 11 independent failures. Atomic width 32
 and both ordered paths at both widths had 0/352 differences each. This
 does not locate the first divergent operation or prove determinism.
+
+`tail-jan1` moved that 10GS logical chain 1,023 with its initial pose and
+budget among slots 0, 511 and min(width − 1, 1,023) at widths 1,023–1,025.
+Width 1,023 omits logical chain 1,022; width 1,025 adds chain 1,024. At
+each fresh prefix (0–4 proposals), all 108 observations (nine placements
+× 12 repeats) agreed within each of atomic, in-loop ordered and staged
+ordered. At four proposals all 108 atomic hashes matched the subsequent
+`many-first1` launches, none the first. Changing placement did not reproduce
+the outlier; this does not resolve it or establish cross-path equality.
 
 `shared-cross1` exported the actual per-warp shared coordinates and atom
 gradients with diagnostic PTX `d07caf52e5bf`, not the unused global scratch.
