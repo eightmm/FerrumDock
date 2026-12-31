@@ -3397,6 +3397,15 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     let mut prev_accepts = vec![vec![0u32]];
     let mut prev_best_keys = vec![vec![None]];
 
+    // Even valid-looking placeholder coordinates must never bypass the
+    // explicit best-only marker when the consumer requests a current pose.
+    let mut marked = make_chunk(0.0, 1, -2.0, 0.0, 1);
+    require_current_snapshot(&marked).unwrap();
+    marked.include_current = false;
+    assert!(require_current_snapshot(&marked)
+        .unwrap_err()
+        .contains("best-only"));
+
     // Identical geometry does not imply identical energy, step or feasibility.
     let mut same = make_chunk(0.0, 1, -2.0, 0.0, 1).chains.remove(0);
     let decode = |s: &fd_cuda::McChainSnapshot, source, id| {

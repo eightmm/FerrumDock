@@ -6633,6 +6633,7 @@ impl ContinuousResident {
                 let schedule = slot.chunk_schedule;
                 let extract_res = (|| {
                     if schedule.observe_every_step {
+                        require_current_snapshot(&result)?;
                         candidate_audit::observe(
                             task,
                             round,
@@ -6644,6 +6645,11 @@ impl ContinuousResident {
                     let Some(chunk_steps) = schedule.archive_steps_at(round) else {
                         return Ok(());
                     };
+                    // Check the decoded payload at the point of use, independently
+                    // of the earlier launch-time transfer optimization.
+                    if chunk_steps <= 1 || prepared.cfg.opt_ins.audit_resident_work {
+                        require_current_snapshot(&result)?;
+                    }
                     if prepared.cfg.opt_ins.audit_resident_work {
                         candidate_audit::write_work(
                             std::io::stderr().lock(),
@@ -6758,6 +6764,9 @@ impl ContinuousResident {
                     slot.options.max_init_attempts,
                 )
                 .map_err(|e| e.to_string())?;
+                if prepared.cfg.opt_ins.admit_final_current {
+                    require_current_snapshot(&final_result)?;
+                }
                 let first_id = slot.next_id;
                 let additional = prepared.cfg.opt_ins.admit_final_current.then(|| {
                     admit_final_currents(
@@ -11581,6 +11590,14 @@ fn resident_snapshot_candidate(
         max_box_violation_angstrom: violation,
         feasible: device_feasible && violation <= bounds.feasibility_tolerance_angstrom,
     })
+}
+
+fn require_current_snapshot(result: &fd_cuda::McChunkResult) -> Result<(), String> {
+    if result.include_current {
+        Ok(())
+    } else {
+        Err("resident MC consumer requires a current pose, received a best-only snapshot".into())
+    }
 }
 
 fn admit_final_currents(
