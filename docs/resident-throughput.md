@@ -191,6 +191,23 @@ entry spill counts on sm_75, sm_89 or sm_120. Static instructions and
 compiler reports are not dynamic memory transactions or evidence of
 throughput. No bundled PTX or default changed from these probes.
 
+**K3a BFGS vector reuse (2026-12-31, offline only).** Against the same
+`d0a2dd3a…` PTX, a probe (`89db019e…`) uses five instead of eight live
+vectors per chain and a dense `d*d` Hessian stride. After acceptance,
+`s`, `y`, `Hy` temporarily occupy `z`, `grad`, `direction`; no exit is
+permitted before restoring `z` and `grad` from the trial arrays. This is
+an address-layout experiment, not a change to the host allocation or bundle.
+On sm_120 the entry stayed at 128 registers; stack went 624→544 B, spill
+stores/loads 528/1280→436/1192 B and evaluator spills 68/56→64/48 B.
+The corresponding entry/evaluator resource comparisons also found no
+increase on sm_75 or sm_89. However, the sm_120 static disassembly trades
+206/132→190/116 LDL/STL instructions for 837/396→865/410 LDG/STG.
+Neither count measures executed traffic. A second variant that delays
+identity initialization reduced the sm_120 entry to 536 B and 444/1144 B
+but removed one WARPSYNC instruction; keep it separate pending a fence audit.
+Require same-device bitwise state, pose, rebind and effort checks and
+paired end-to-end timings before considering any kernel change.
+
 **Prelaunch memory recovery.** Continuous admission may reserve spare
 capacity for a future ligand. If the fresh constructor reports only
 `cuMemAlloc_v2` code 2 and there are retired/idle workspaces or a smaller
