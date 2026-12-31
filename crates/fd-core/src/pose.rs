@@ -922,12 +922,12 @@ impl MolecularKinematics {
         let result = match &self.tree {
             None => return self.apply_pose_reference(pose, out_coords),
             Some(t) if self.joints.len() < 8 => {
-                self.apply_pose_tree::<9, true>(t, pose, out_coords)
+                self.apply_pose_tree::<9, false>(t, pose, out_coords)
             }
             Some(t) if self.joints.len() < 24 => {
-                self.apply_pose_tree::<25, true>(t, pose, out_coords)
+                self.apply_pose_tree::<25, false>(t, pose, out_coords)
             }
-            Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, true>(t, pose, out_coords),
+            Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, false>(t, pose, out_coords),
         };
         // Composed transforms can overflow for coordinates near `f64::MAX`
         // where the sequential rotations stay finite; the reference path then
@@ -962,6 +962,8 @@ impl MolecularKinematics {
         }
     }
 
+    // Axis reuse remains a test-only comparison: faster geometry did not
+    // translate to faster 1k screening (see docs/resident-throughput.md).
     fn apply_pose_tree<const SLOTS: usize, const CACHE_AXES: bool>(
         &self,
         tree: &FragmentTree,
@@ -1609,11 +1611,11 @@ mod fragment_tree_tests {
                         for a in pose.torsions.iter_mut().step_by(2) {
                             *a = parent;
                         }
-                        k.apply_pose(&pose, &mut actual).unwrap();
-                        k.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, false>(
+                        k.apply_pose(&pose, &mut expected).unwrap();
+                        k.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }, true>(
                             tree,
                             &pose,
-                            &mut expected,
+                            &mut actual,
                         )
                         .unwrap();
                         let bits = |v: &Vec3| [v.x, v.y, v.z].map(f64::to_bits);

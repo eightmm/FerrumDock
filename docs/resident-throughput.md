@@ -44,7 +44,7 @@ All included. Shared device, 49,610 MiB already in use; lease-wide temperature
 profiles lacked that event. Report its paired result as null with missing
 counts, never as a zero or by excluding those runs.
 
-## Exact axis reuse in candidate geometry (2026-12-31)
+## Exact axis reuse in candidate geometry: test only (2026-12-31)
 
 The FP64 tree transform can reuse the reference origin and normalized axis
 only when **both** endpoint frames still return reference coordinates exactly.
@@ -61,6 +61,15 @@ ABBA/BAAB blocks. Median time per isolated transform was 503 → 445 and
 eight active torsions the corresponding paired changes were −8.74% and
 −8.64%. Preallocated outputs, no candidate allocation, clustering, GPU or
 publication. These are not end-to-end docking speedups.
+
+`axis-1k-02` measured clean `ea84dd7d` vs `4e355856` at fixed verification
+depth 16 with reuse, same four-receptor timing protocol and stored-output
+signature as the depth trial. Selection fell 4.98% paired, but snapshot wait
+rose 6.20% and throughput fell 4.46% [−5.47, −1.10] paired, only two wins
+in ten. Separate medians 37.01 vs 31.71/s. Shared GPU variability was large
+(−24.23 to +34.97% per pair); this does not establish that exact axis reuse
+caused the slowdown. **Not retained in runtime dispatch**: test the cached
+variant against the recomputed production path until a wall gain is shown.
 
 ## Bounded retirement and actual work (2026-12-31)
 
@@ -176,6 +185,13 @@ did not imply equal trajectories. These are distinct executions, not a
 bisection of one launch. No discrepancies were logged in the 268 in-loop
 ordered or 268 staged ordered comparisons. Counts include related prefixes,
 not independent trials. Neither ordered result overrides the failed receipt.
+
+`contrast-live1` follow-up on 1STP seed 42, same PTX, 32 chains, 60 local
+iterations, four warps. Fresh same-seed pairs matched in 224/224 ordinary
+and 224/224 in-loop ordered comparisons. Per mode: 32 repeats at each
+(proposals, local evaluation cap, initialization attempts) of (0,1,1),
+(0,2,1), (0,180,1), (0,180,4), (1,180,4), (4,180,4) and (8,180,4).
+Shortened diagnostics did not reproduce the failure; no fix inferred.
 
 Three ABBA comparisons: `21f0ac80` vs `f5e487df` ordinary ordered and staged
 ordered, plus ordinary vs staged at `f5e487df`. Four fixtures × three seeds,
