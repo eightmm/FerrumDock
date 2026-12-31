@@ -49,8 +49,9 @@ use fd_optim::mc_search::{
     SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
-    cluster_top_k, compute_rmsd, direct_rmsd, validate_pose_geometry, ClusteringConfig,
-    DiversePoseCandidate, GeometryCheckConfig, RmsdMetric, DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    cluster_top_k, cluster_top_k_in_place, compute_rmsd, direct_rmsd, validate_pose_geometry,
+    ClusteringConfig, DiversePoseCandidate, GeometryCheckConfig, RmsdMetric,
+    DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
 use fd_optim::stratified_init::HaltonPoseSampler;
@@ -11710,8 +11711,8 @@ fn extract_resident_chunk_candidates(
             candidate_audit::ingress(&pools[t_idx][previous_len..])?;
         }
         if pools[t_idx].len() > tcfg.archive_capacity {
-            let selected = cluster_top_k(
-                &pools[t_idx],
+            let selected = cluster_top_k_in_place(
+                &mut pools[t_idx],
                 &ClusteringConfig {
                     rmsd_cutoff: tcfg.archive_rmsd_cutoff,
                     max_modes: tcfg.archive_capacity,
@@ -11720,7 +11721,7 @@ fn extract_resident_chunk_candidates(
                 },
             );
             task.prepared.record_resident_candidates(started);
-            pools[t_idx] = selected.map_err(|e| SearchError::from(e).to_string())?;
+            selected.map_err(|e| SearchError::from(e).to_string())?;
         } else {
             task.prepared.record_resident_candidates(started);
         }

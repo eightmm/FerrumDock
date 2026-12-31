@@ -1927,15 +1927,72 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
     candidates: &[T],
     config: &ClusteringConfig,
 ) -> Result<Vec<T>, RmsdError> {
-    let (ordered, all_ordinary) = ordered_for_clustering_checked(candidates, config)?;
+    Ok(cluster_representatives(candidates, config)?
+        .into_iter()
+        .cloned()
+        .collect())
+}
+
+fn cluster_representatives<'a, T: DiversePoseCandidate>(
+    candidates: &'a [T],
+    config: &ClusteringConfig,
+) -> Result<Vec<&'a T>, RmsdError> {
+    let (mut ordered, all_ordinary) = ordered_for_clustering_checked(candidates, config)?;
     if ordered.len() < 2 || config.max_modes == 1 {
-        return Ok(ordered.first().map(|&c| c.clone()).into_iter().collect());
+        ordered.truncate(1);
+        return Ok(ordered);
     }
     let atoms = ordered[0].heavy_coords().len();
     let validated_group = clustering_group(&config.metric, atoms)?;
     let retained =
         cluster_top_k_inner(ordered, all_ordinary, atoms, config, validated_group, false)?;
-    Ok(retained.refs.into_iter().cloned().collect())
+    Ok(retained.refs)
+}
+
+/// Same representatives and order as [`cluster_top_k`], without cloning pose
+/// payloads. Validation completes before the first mutation. Retains capacity.
+pub fn cluster_top_k_in_place<T: DiversePoseCandidate>(
+    candidates: &mut Vec<T>,
+    config: &ClusteringConfig,
+) -> Result<(), RmsdError> {
+    let reps = cluster_representatives(candidates, config)?;
+    let k = reps.len();
+    if size_of::<T>() == 0 {
+        candidates.truncate(k);
+        return Ok(());
+    }
+    let selected: Vec<_> = reps
+        .into_iter()
+        .map(|item| {
+            candidates
+                .as_slice()
+                .element_offset(item)
+                .expect("representative belongs to input")
+        })
+        .collect();
+    move_selected_to_front(candidates, &selected);
+    Ok(())
+}
+
+fn move_selected_to_front<T>(items: &mut Vec<T>, selected: &[usize]) {
+    let k = selected.len();
+    // Only prefix elements can be displaced before their turn. Each suffix
+    // source is used once. Track both directions for the still-live prefix.
+    let mut positions: Vec<_> = (0..k).map(|i| (i, i)).collect();
+    for (dest, &original) in selected.iter().enumerate() {
+        let src = if original < k {
+            positions[original].0
+        } else {
+            original
+        };
+        items.swap(dest, src);
+        let displaced = positions[dest].1;
+        positions[displaced].0 = src;
+        if src < k {
+            positions[src].1 = displaced;
+        }
+    }
+    items.truncate(k);
 }
 
 struct RetainedCluster<'a, T> {
@@ -2560,6 +2617,21 @@ mod tests {
     }
 
     #[test]
+    fn in_place_selection_preserves_every_ordered_subset() {
+        fn check(order: &mut [usize], n: usize) {
+            let mut actual: Vec<_> = (0..order.len()).collect();
+            move_selected_to_front(&mut actual, &order[..n]);
+            assert_eq!(actual, order[..n]);
+            for i in n..order.len() {
+                order.swap(i, n);
+                check(order, n + 1);
+                order.swap(i, n);
+            }
+        }
+        check(&mut [0, 1, 2, 3, 4, 5, 6], 0);
+    }
+
+    #[test]
     fn clustering_preserves_stable_ties_and_ordered_sum_at_strict_cutoff() {
         let pose = |chain, energy, xs: [f64; 5]| DummyCandidate {
             id: 0,
@@ -2600,6 +2672,18 @@ mod tests {
         ] {
             cfg.rmsd_cutoff = threshold;
             let plain = cluster_top_k(&candidates, &cfg).unwrap();
+            let mut owned = candidates.to_vec();
+            let first_coords = owned[2].coords.as_ptr();
+            let capacity = owned.capacity();
+            cluster_top_k_in_place(&mut owned, &cfg).unwrap();
+            assert_eq!(owned.capacity(), capacity);
+            assert_eq!(owned[0].coords.as_ptr(), first_coords);
+            assert_eq!(owned.len(), plain.len());
+            for (got, reference) in owned.iter().zip(&plain) {
+                assert_eq!(got.coords, reference.coords);
+                assert_eq!(got.energy.to_bits(), reference.energy.to_bits());
+                assert_eq!(got.tie_break_key(), reference.tie_break_key());
+            }
             let supported = cluster_top_k_with_support(&candidates, &cfg, threshold).unwrap();
             assert_eq!(plain[0].coords, candidates[2].coords);
             assert_eq!(supported[0].0.coords, candidates[2].coords);
