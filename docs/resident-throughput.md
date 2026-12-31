@@ -44,6 +44,21 @@ All included. Shared device, 49,610 MiB already in use; lease-wide temperature
 profiles lacked that event. Report its paired result as null with missing
 counts, never as a zero or by excluding those runs.
 
+### 10k direction check (2027-01-01 KST)
+
+`width10-live1`, same clean `83914918` binary, GPU and controls. Single AB,
+not a confidence interval: depth 16 → 8, **43.58 → 48.21 tasks/s** (+10.64%),
+229.49 → 207.42 s wall (22.95 → 20.74 ms/task amortized). Peak pending 16 →
+24, sampled process VRAM 998 → 1,208 MiB, RSS 243.66 → 258.88 MiB. Snapshot
+wait 149.32 → 127.34 s; selection 32.29 → 32.56 s. Original inputs, journal,
+drain, readback, clean build, zero OOM retries/splits and per-task signatures
+rechecked including both separate 32-task warmups. Each measured arm had
+10,000 distinct completed tasks, 30,000 stored poses, 20,447,882,825 evaluations,
+10,124,891/10,240,000 completed chains, 151,873,365/153,600,000 proposals
+and 9,961,689 failed local solves. Same shortfalls, not complete chain effort.
+The first 1,000 tasks overlap the depth pilot. No 100k inference. A subsequent
+8/4/2 depth sweep missed its start cutoff and did not launch.
+
 ### Earlier refill while awaiting durable observe (experimental)
 
 `refill-live2`, `ea84dd7d` vs a dirty scheduler overlay, same ordered DB
