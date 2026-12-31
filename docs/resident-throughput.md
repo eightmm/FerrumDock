@@ -193,6 +193,17 @@ Delaying `1 − cos` raised evaluator spill loads to 60 B on sm_120; the
 combination raised entry stack 624 → 632 B. These are ptxas reports, not
 measured traffic. No live timing, adoption or bundled PTX change.
 
+`elide-live1` compared `ff2fd164` with an isolated candidate that skipped
+cloning a feasible Current identical to its just-inserted Best (same step,
+pose and energy bits) only after exceeding archive capacity, with positive
+direct RMSD cutoff and auditing off. Candidate IDs still advanced. Ordered
+depth 8, reuse on, 64 ABBA then 1k × ten pairs: all 20,256 task records
+matched on effort, three stored poses and artifacts. Candidate selection
+fell 4.600 → 4.076 ms/task (paired −13.29% [−15.84%, −11.10%], 10/10).
+Screening throughput was 38.63 → 38.78/s (25.89 → 25.82 ms/task), paired
++1.07% [−0.11%, +7.65%], 6/10. The stage saving did not establish an
+end-to-end improvement; no production change or full archive parity claim.
+
 `phase-live1` compared clean `ff2fd164` with an isolated two-phase FIFO
 relaunch before CPU candidate extraction (32 streams and inflight, depth
 8, reuse on). The 64 ABBA pilot and 1k ten-pair run matched all 20,256
