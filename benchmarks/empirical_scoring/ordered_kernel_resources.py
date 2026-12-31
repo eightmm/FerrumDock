@@ -1,4 +1,9 @@
-"""Offline K3a compiler resource comparison. Never loads a CUDA driver or launches a kernel."""
+"""Offline K3a compiler resource comparison. Never loads a CUDA driver or launches a kernel.
+
+Optional SASS counts describe static instructions in the compiled entry, including
+predicated sites and embedded routines. They cannot establish executed traffic,
+performance, or kernel qualification.
+"""
 import argparse
 import hashlib
 import json
@@ -8,6 +13,79 @@ import subprocess
 
 ENTRY = 'fd_vina_mc_chunk_warp_opt00_f32'
 EVAL = 'fd_cuda_kernels__local_opt__eval_opt00_bounded'
+OPERAND_COUNTS = {
+    'LDL': 2, 'STL': 2, 'LDG': 2, 'STG': 2, 'FFMA': 4, 'FADD': 3, 'FMUL': 3,
+    'WARPSYNC': 1, 'SHFL': 5,
+}
+WARP_OPERANDS = {'WARPSYNC.ALL': 0, 'WARPSYNC.COLLECTIVE': 2}
+
+# cuobjdump prints two 64-bit words per instruction on the supported targets.
+WORD = r'/\* 0x[0-9a-fA-F]{16} \*/'
+INSTRUCTION = re.compile(
+    r'/\*([0-9a-fA-F]+)\*/\s+(?:@!?U?P[0-6T]\s+)?'
+    r'([A-Z][A-Z0-9]*(?:\.[A-Z0-9_]+)*)'
+    r'(?:\s+([a-zA-Z0-9_.,+\-\[\]~|! \t]+?))?\s*;\s+' + WORD
+)
+
+
+def sass_counts(output, arch):
+    """Require a complete, single-entry cuobjdump listing for the requested target."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if (len(lines) < 7 or not re.fullmatch(r'code for\s+' + arch, lines[0])
+            or not re.fullmatch(r'\.target\s+' + arch, lines[1])
+            or not re.fullmatch(r'Function\s*:\s*' + ENTRY, lines[2])
+            or not re.fullmatch(r'\.headerflags\s+@"EF_CUDA_SM' + arch[3:] + r'(?: EF_CUDA_[A-Z0-9_()]+)*"', lines[3])
+            or lines[-1] != '..........'):
+        raise ValueError('expected one ordered SASS function for the requested architecture')
+
+    # The evaluator is reported separately by ptxas but lives inside this
+    # function in the cubin. Do not filter the dump and hide other functions.
+    counts = dict.fromkeys(OPERAND_COUNTS, 0)
+    body = lines[4:-1]
+    if len(body) % 2:
+        raise ValueError('incomplete SASS instruction')
+    for index in range(0, len(body), 2):
+        match = INSTRUCTION.fullmatch(body[index])
+        if (not match or int(match[1], 16) != index // 2 * 16
+                or not re.fullmatch(WORD, body[index + 1])):
+            raise ValueError(f'malformed or unsupported SASS at instruction {index // 2}')
+        mnemonic = match[2]
+        opcode = mnemonic.partition('.')[0]
+        operands = match[3].split(',') if match[3] else []
+        if (opcode in ('INVALID', 'UNKNOWN', 'UNSUPPORTED')
+                or any(not arg.strip() or arg.count('[') != arg.count(']') for arg in operands)):
+            raise ValueError(f'unsupported SASS instruction {mnemonic}')
+        if opcode in counts:
+            if len(operands) != WARP_OPERANDS.get(mnemonic, OPERAND_COUNTS[opcode]):
+                raise ValueError(f'malformed SASS instruction {mnemonic}')
+            counts[opcode] += 1
+        elif not operands and opcode not in ('NOP', 'EXIT', 'ENDCOLLECTIVE', 'YIELD'):
+            raise ValueError(f'unsupported SASS instruction {mnemonic}')
+    return counts
+
+
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def disassemble(tool, arch, out, tool_digest):
+    cubin = out / 'kernel.cubin'
+    if not cubin.stat().st_size:
+        raise ValueError('empty kernel.cubin')
+    digest = sha256(cubin)
+    cmd = [str(tool), '--dump-sass', cubin.name]
+    run = subprocess.run(cmd, cwd=out, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    (out / 'kernel.sass').write_bytes(run.stdout)
+    (out / 'cuobjdump.log').write_bytes(run.stderr)
+    attempt = dict(command=cmd, exit_code=run.returncode, cuobjdump_sha256=tool_digest, cubin_sha256=digest,
+                   sass_sha256=hashlib.sha256(run.stdout).hexdigest())
+    (out / 'cuobjdump.attempt.json').write_text(json.dumps(attempt))
+    run.check_returncode()
+    if run.stderr or sha256(cubin) != digest:
+        raise ValueError('cuobjdump diagnostic or changed cubin')
+    return dict(function=ENTRY, cubin_sha256=digest, sass_sha256=attempt['sass_sha256'],
+                counts=sass_counts(run.stdout.decode('ascii'), arch))
 
 
 def resources(log, arch):
@@ -52,6 +130,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ptxas', type=Path, required=True)
+    parser.add_argument('--cuobjdump', type=Path, help='count static SASS instructions in each generated cubin')
     parser.add_argument('--arch', required=True)
     parser.add_argument('--baseline', type=Path, required=True)
     parser.add_argument('--candidate', type=Path, required=True)
@@ -61,15 +140,20 @@ def main():
     out = args.output
     out.mkdir()
     tool = args.ptxas.resolve(strict=True)
-    with tool.open('rb') as stream:
-        tool_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    tool_digest = sha256(tool)
     receipt = dict(arch=args.arch, ptxas_sha256=tool_digest,
                    version=subprocess.check_output([tool, '--version'], text=True), scope='offline-static-only')
+    if args.cuobjdump:
+        cuobjdump = args.cuobjdump.resolve(strict=True)
+        receipt['cuobjdump_sha256'] = sha256(cuobjdump)
     for key, path in [('baseline', args.baseline), ('candidate', args.candidate)]:
         receipt[key] = compile_one(tool, args.arch, path, out / key)
-    with tool.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != tool_digest:
-            raise ValueError('ptxas changed during comparison')
+        if args.cuobjdump:
+            receipt[key]['sass'] = disassemble(cuobjdump, args.arch, out / key, receipt['cuobjdump_sha256'])
+    if sha256(tool) != tool_digest:
+        raise ValueError('ptxas changed during comparison')
+    if args.cuobjdump and sha256(cuobjdump) != receipt['cuobjdump_sha256']:
+        raise ValueError('cuobjdump changed during comparison')
     receipt['increased'] = [f'{role}.{key}' for role in ('entry', 'evaluator')
                             for key, value in receipt['baseline'][role].items()
                             if receipt['candidate'][role][key] > value]

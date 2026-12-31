@@ -196,6 +196,12 @@ python3 -B benchmarks/empirical_scoring/ordered_kernel_resources.py "$NEW" \
   --candidate "$EXPERIMENTAL_PTX"
 ```
 
+Optionally pass `--cuobjdump "$CUOBJDUMP"` to count static SASS instruction
+sites in each single-entry cubin. The comparison includes the embedded
+evaluator and predicated sites. Each arm keeps disassembly, stderr, tool and
+artifact digests, command and exit. The parser requires the observed two-word
+instruction format; do not interpret missing or unsupported dumps as zero.
+
 On sm_120, ptxas 13.2.78, baseline `d0a2dd3a…` used 128 registers,
 624 B stack and 528/1280 B spill stores/loads. Hoisting grid headers
 raised these to 688 B and 596/1444 B. Skipping the last BFGS update
