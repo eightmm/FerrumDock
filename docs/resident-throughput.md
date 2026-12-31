@@ -1223,6 +1223,19 @@ from splits and task attempts. Fresh profile counters include both calls.
 CPU injected-constructor checks exercise retry, repeat failure, no savings
 and unrelated errors. These are not live device memory-pressure results.
 
+**Standard resident waves with reuse.** Wave planning removes matching
+idle workspaces from the pool before any fresh allocation. If a fresh
+constructor returns `cuMemAlloc_v2` code 2, release cached reservations
+only for the unstarted suffix, then retry that constructor once at the
+same size if any reservation was released. Count discarded reservations
+in the workspace profile and the retry in `workspace_oom_exact_retries`.
+A repeated allocation OOM still requires an initialized prefix to split;
+never rerun that prefix or change the suffix order. This is not a split
+of an individual homogeneous subchunk. Non-allocation errors and rebind
+failures do not take this path. The injected CPU regression checks owner
+lifetimes at retry, empty suffix caches, repeated and unrelated failures,
+and profiling on/off. No physical device OOM claim.
+
 **Snapshot traffic and retry contract.** `McChunkResult::include_current`
 distinguishes actual current poses from placeholders. For `n` active chains
 and `t` torsions per ligand, inferred snapshot D2H is `n*(184+8*t)` bytes

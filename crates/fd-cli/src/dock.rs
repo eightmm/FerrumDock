@@ -3276,6 +3276,41 @@ fn defer_workspace_oom(error: &fd_cuda::CudaError, active: usize) -> bool {
 }
 
 impl ResidentPool {
+    fn allocate_wave_fresh<W>(
+        &mut self,
+        reserved: &mut [Option<IdleWorkspace<W>>],
+        mut allocate: impl FnMut() -> Result<W, fd_cuda::CudaError>,
+    ) -> Result<W, fd_cuda::CudaError> {
+        let mut attempt = |pool: &mut Self| {
+            let start = pool.mark();
+            let fresh = allocate();
+            if pool.profile {
+                pool.workspace_profile.fresh_attempts += 1;
+                pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
+                pool.record("resident_fresh", start);
+            }
+            fresh
+        };
+        let first = attempt(self);
+        if !first.as_ref().is_err_and(workspace_allocation_oom) {
+            return first;
+        }
+        // These idle workspaces left the pool during wave planning. Release
+        // only reservations for the untouched suffix, before any starts for
+        // this subchunk. Retry the same size once if we released a reservation.
+        let start = self.mark();
+        let dropped = reserved.iter_mut().filter_map(Option::take).count();
+        if dropped == 0 {
+            return first;
+        }
+        if self.profile {
+            self.workspace_profile.idle_discards += dropped;
+            self.record("resident_drop_oom", start);
+        }
+        self.workspace_oom_exact_retries += 1;
+        attempt(self)
+    }
+
     pub(crate) fn clear_idle(&mut self, reason: &'static str) {
         if self.idle.is_empty() {
             return;
@@ -5681,9 +5716,11 @@ impl PreparedDock {
                 })
                 .collect();
             pool.clear_idle("resident_drop_unmatched");
-            let mut remaining = wave.into_iter().zip(reuse);
+            let mut remaining = wave.into_iter();
+            let mut reserved = reuse.into_iter();
             let mut split = false;
-            while let Some((mut sc, cached)) = remaining.next() {
+            while let Some(mut sc) = remaining.next() {
+                let cached = reserved.next().expect("one reservation per subchunk");
                 let c_tasks = sc.tasks.len();
                 let total_chains = c_tasks * sc.num_chains;
                 let slot_t0 = Instant::now();
@@ -5700,14 +5737,10 @@ impl PreparedDock {
                     }
                     result
                 } else {
-                    let fresh =
-                        pool.trial
-                            .new_workspace(sc.gpu_grid, &sc.desc, sc.weights, total_chains);
-                    if pool.profile {
-                        pool.workspace_profile.fresh_attempts += 1;
-                        pool.workspace_profile.fresh_failures += usize::from(fresh.is_err());
-                        pool.record("resident_fresh", Some(slot_t0));
-                    }
+                    let trial = pool.trial;
+                    let fresh = pool.allocate_wave_fresh(reserved.as_mut_slice(), || {
+                        trial.new_workspace(sc.gpu_grid, &sc.desc, sc.weights, total_chains)
+                    });
                     if fresh
                         .as_ref()
                         .is_err_and(|e| defer_workspace_oom(e, active.len()))
@@ -5715,9 +5748,7 @@ impl PreparedDock {
                         // Settle the initialized prefix exactly once; only the
                         // untouched suffix retries, without cached allocations.
                         // Strictly shorter waves terminate even under pressure.
-                        let tail = std::iter::once(sc)
-                            .chain(remaining.map(|(rest, _)| rest))
-                            .collect();
+                        let tail = std::iter::once(sc).chain(remaining).collect();
                         waves.push_front(tail);
                         pool.workspace_oom_splits += 1;
                         split = true;

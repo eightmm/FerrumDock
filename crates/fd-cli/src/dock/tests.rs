@@ -484,6 +484,90 @@ fn oversized_reuse_bucket_oom_retries_once_at_exact_ligand_size_before_initializ
 }
 
 #[test]
+fn wave_oom_reclaims_only_unstarted_reservations_before_one_exact_retry() {
+    use std::rc::Rc;
+    let owner = Rc::new(());
+    let cached = || {
+        Some(IdleWorkspace {
+            bytes: 80,
+            storage: ResidentWorkspaceStorage::Ordered,
+            workspace: Rc::clone(&owner),
+        })
+    };
+    let error = |code| fd_cuda::CudaError::DriverCallFailed {
+        fn_name: "cuMemAlloc_v2",
+        code,
+    };
+    for (first, second, has_cache, profile) in [
+        (2, 0, true, true),
+        (2, 2, true, true),
+        (2, 700, true, false),
+        (2, 0, false, true),
+        (700, 0, true, true),
+    ] {
+        let mut pool = ResidentPool {
+            profile,
+            ..Default::default()
+        };
+        let mut reserved = if has_cache {
+            vec![cached(), None, cached(), None, cached()]
+        } else {
+            vec![cached(), None, None, None, None]
+        }
+        .into_iter();
+        let active = reserved.next().unwrap().unwrap();
+        assert!(reserved.next().unwrap().is_none());
+        let retry = first == 2 && has_cache;
+        let mut calls = 0;
+        let result = pool.allocate_wave_fresh(reserved.as_mut_slice(), || {
+            calls += 1;
+            if calls == 1 {
+                return Err(error(first));
+            }
+            assert!(Rc::ptr_eq(&active.workspace, &owner));
+            assert_eq!(Rc::strong_count(&owner), 2, "cached allocations still held");
+            if second == 0 {
+                Ok(Rc::clone(&owner))
+            } else {
+                Err(error(second))
+            }
+        });
+        assert_eq!(calls, 1 + usize::from(retry));
+        assert_eq!(
+            reserved.map(|c| c.is_some()).collect::<Vec<_>>(),
+            [has_cache && !retry, false, has_cache && !retry]
+        );
+        assert_eq!(pool.workspace_oom_exact_retries, usize::from(retry));
+        assert_eq!(
+            pool.workspace_profile.idle_discards,
+            2 * usize::from(profile && retry)
+        );
+        assert_eq!(
+            pool.stages.contains_key("resident_drop_oom"),
+            profile && retry
+        );
+        assert_eq!(
+            pool.workspace_profile.fresh_attempts,
+            calls * usize::from(profile)
+        );
+        assert_eq!(
+            pool.workspace_profile.fresh_failures,
+            (calls - usize::from(result.is_ok())) * usize::from(profile)
+        );
+        if retry && second == 0 {
+            assert!(result.is_ok());
+        } else {
+            let e = result.unwrap_err();
+            assert_eq!(
+                defer_workspace_oom(&e, 1),
+                (if retry { second } else { first }) == 2
+            );
+            assert!(!defer_workspace_oom(&e, 0));
+        }
+    }
+}
+
+#[test]
 fn workspace_retry_requires_a_releasable_prefix_and_device_allocation_oom() {
     let failure = |fn_name, code| fd_cuda::CudaError::DriverCallFailed { fn_name, code };
     let oom = failure("cuMemAlloc_v2", 2);
