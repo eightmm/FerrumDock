@@ -634,6 +634,28 @@ Not blind, not PB-valid, not evidence to promote either a torsion gate or G1.
 Native screen-only rates on the CH65 build were 2.23, 2.76 and 2.15 trials/s
 respectively; these 39 separate receptors are not a fixed-receptor benchmark.
 
+**CH93 tail-spacing control (offline, 2026-12-31).** Run
+`vina_flex_fill.py LOCAL RAW TRIALS NEW [--dev]` with the same sealed inputs
+as below. Preserve the first three symmetric G1 centers, then continue in
+stable score order without revisiting earlier candidates; reduce the minimum
+symmetry-aware spacing from 2 to 1.5 Å for ranks 4–9. Only evaluate against
+references after selection. The full distance matrix must reproduce the
+original 2 Å selection. No new docking or search work.
+
+| Exposed subset | Top9 at 2 Å → tail 1.5 Å | Gain / loss | 2 Å distinct centers before → after |
+| --- | ---: | ---: | ---: |
+| Dev, seed 42 | 50 → 51 /64 | 1 / 0 | 576 → 502 |
+| Dev, 8+ torsions | 19 → 19 /28 | 0 / 0 | 252 → 216 |
+| Held, five seeds | 154 → 154 /195 | 3 / 3 | 1,751 → 1,575 |
+| Held, 8+ torsions | 45 → 48 /70 | 3 / 0 | 630 → 570 |
+
+The exposed 8+ improvement (+4.29 pp, target-bootstrap 95% interval
+[0, 12.86], 14 targets, 10,000 draws, seed 20261226, no multiplicity
+correction) did not repeat on dev. All three held losses were in 0–7.
+**Reject as a default**: no overall held gain, poorer diversity, and no way
+to recover a pose absent from the retained pool. Absence here does not prove
+that the MC walk never generated a hit.
+
 `vina_pool_gaps.py LOCAL RAW TRIALS NEW` replays the first build's five
 sealed `two_g1` launches (held1 seal `2486f401ee1c0a9c39b0a6b20bdf0bc5fd7f52dffa9cb1a3eb1c866758fbaab9`).
 It checks the frozen trial table and scores the reference only after selection.

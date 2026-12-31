@@ -91,6 +91,27 @@ class VinaRouteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(summarize(dev+dev,dev=True))
 
+    def test_protected_tail_spacing_preserves_prefix_and_boundary(self):
+        from vina_flex_fill import tail_indices
+        x = np.array([0., 1.5, 2., 4., 5.499999, 5.5, 8.])
+        distance = (x[:, None] - x[None, :]) ** 2
+        original = [0, 2, 3, 6]
+        self.assertEqual(tail_indices(distance, original), [0, 2, 3, 5, 6])
+        self.assertEqual(tail_indices(distance[:3, :3], [0, 2]), [0, 2])
+        with self.assertRaises(ValueError):
+            tail_indices(distance, [0, 1, 3, 6])
+
+    def test_tail_fill_tradeoff_uses_identical_pool_and_reference_only_for_hits(self):
+        from vina_flex_fill import compare
+        # All scores tied. The tighter spacing admits x=5.5 and displaces x=23.
+        pool = [(0., np.array([[x, 0., 0.]]), 0, 'a', i)
+                for i, x in enumerate([0., 2., 4., 5.5, 8., 11., 14., 17., 20., 23.])]
+        original = pool[:3] + pool[4:]
+        for x, y, gain, loss in [(23., 0., 0, 1), (5.5, 1.9, 1, 0), (0., 0., 0, 0)]:
+            row = compare(pool, original, [[0]], np.array([[[x, y, 0.]]]))
+            self.assertEqual((row['gain'], row['loss']), (gain, loss))
+            self.assertEqual((row['base_modes'], row['tail_modes'], row['tail_unique_2a']), (9, 9, 8))
+
     def test_hits_use_receptor_frame_and_explicit_permutations(self):
         x = np.array([[0.,0.,0.],[5.,0.,0.]])
         refs = np.array([x,x[::-1]])

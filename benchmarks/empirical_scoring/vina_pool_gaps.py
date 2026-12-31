@@ -74,7 +74,7 @@ def launches(raw, dev):
                 yield seed, raw/f'{arm}-{seed}-{build}', record
 
 
-def report(local, raw, trials, out, dev=False):
+def replay(local, raw, trials, dev=False, *, inspect=None):
     require(__debug__, 'assertions required')
     require(sha(trials) == (DEV_TRIALS if dev else TRIALS) and sha(raw/'seal.json') == (DEV_SEAL if dev else SEAL) and
             read(raw/'seal.json') == {k:sha(raw/k) for k in ('plan.json','attempts.jsonl')}, 'receipt drift')
@@ -111,6 +111,8 @@ def report(local, raw, trials, out, dev=False):
             require(len(counts)==1 and t not in observed, 'torsion count drift or duplicate target')
             observed[t] = dict(target=t,seed=seed,torsions=counts.pop(),same_conformer=int(picks[0]==picks[1]),
                                **gaps(pool,chosen,refs[t],keys))
+            if inspect is not None:
+                inspect(t, seed, pool, chosen, graphs[t][1], refs[t])
         for stat in decode_gpu(folder,arm,data,graphs,0,refs,seed=seed,observe_pool=observe):
             t = stat['target']
             row = observed[t]
@@ -122,6 +124,11 @@ def report(local, raw, trials, out, dev=False):
                              plain9=plain9,plain9_when_absent=plain9*row['absent'],
                              plain9_when_pool_only=plain9*row['pool_only'],
                              new_top9=(1-plain9)*row['top9']))
+    return rows
+
+
+def report(local, raw, trials, out, dev=False):
+    rows = replay(local, raw, trials, dev)
     summary = list(summarize(rows,dev=dev))
     out.mkdir()
     save(out/'summary.csv',summary)
