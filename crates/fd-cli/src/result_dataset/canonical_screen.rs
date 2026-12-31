@@ -1123,7 +1123,8 @@ pub(crate) fn stage_final(path: &Path, run_id: &str, chunk: &Chunk) -> Result<St
 /// without replacement, or, only when no stage exists, `rebuild` reproduces it
 /// from the sealed tasks. A staging entry not proven to be this run's complete
 /// stage, or a proven stage whose digest differs from `commitment`, is refused
-/// untouched without calling `rebuild`.
+/// untouched without calling `rebuild`. A failed rename of an existing stage
+/// leaves it in place for a later attempt.
 pub(crate) fn adopt_final(
     path: &Path,
     run_id: &str,
@@ -1161,7 +1162,7 @@ pub(crate) fn adopt_final(
                 )
                 .into());
             }
-            publication::Staging::adopt(staged).publish(path)?;
+            publication::Staging::publish_retained(staged, path)?;
             return Ok(());
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3172,6 +3173,46 @@ mod tests {
         assert_eq!(
             super::super::validate(&dest).unwrap(),
             fixture().poses.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adopt_final_keeps_the_stage_when_publication_fails() {
+        use super::super::canonical_codec::fixture::{chunk as fixture, RUN};
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("fd-canon-screen-publish-failure");
+        let parent = scratch.0.join("recovery");
+        std::fs::create_dir(&parent).unwrap();
+        let dest = parent.join("ds");
+        let staged = stage_final(&dest, RUN, &fixture()).unwrap();
+        let before = snapshot(&parent);
+        let mode = |bits| {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(bits)).unwrap()
+        };
+        // The stage stays readable and provably owned, but cannot be renamed.
+        mode(0o500);
+        let probe = parent.join("probe");
+        if std::fs::create_dir(&probe).is_ok() {
+            // Privileged users can bypass directory permissions. Reproduce
+            // the no-replace collision after verification instead.
+            mode(0o700);
+            let existing = final_stage_path(&dest, RUN).unwrap();
+            assert!(publication::Staging::publish_retained(existing, &probe).is_err());
+            std::fs::remove_dir(probe).unwrap();
+        } else {
+            let result = adopt_final(&dest, RUN, &staged, no_rebuild);
+            mode(0o700);
+            assert!(result.is_err());
+        }
+        assert_eq!(snapshot(&parent), before);
+
+        // The next attempt adopts the same stage without any rebuild.
+        adopt_final(&dest, RUN, &staged, no_rebuild).unwrap();
+        assert_eq!(listing(&parent), ["ds"]);
+        assert_eq!(
+            super::super::reader::manifest_sha256(&dest).unwrap(),
+            staged
         );
     }
 

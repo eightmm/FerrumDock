@@ -50,6 +50,15 @@ impl Staging {
         }
     }
 
+    /// Publish a stage that must survive a failed publication, such as the
+    /// verified copy a previous process left behind.
+    pub(super) fn publish_retained(path: PathBuf, dest: &Path) -> io::Result<()> {
+        let mut stage = Self::adopt(path);
+        // Disarms removal on drop before the rename is attempted.
+        stage.published = true;
+        stage.publish(dest)
+    }
+
     /// Keep the staged directory on disk and return its path.
     pub(super) fn persist(mut self) -> PathBuf {
         self.published = true;
