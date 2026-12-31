@@ -3565,6 +3565,183 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
 }
 
 #[test]
+fn resident_extraction_keeps_first_winner_across_feasibility_and_clustering() {
+    let prepared = PreparedDock::prepare(&cpu_3ptb_args(9, BudgetValue::Explicit(48))).unwrap();
+    let pivot = prepared.system.kinematics.pivot_ref();
+    let snapshot = |energy, feasible| extraction_snapshot(&prepared, energy, feasible);
+    let mut chains = [
+        snapshot(f32::NAN, true),
+        snapshot(-1., true),
+        snapshot(-2., false),
+        snapshot(-3., true),
+        snapshot(-3., true),
+    ];
+    chains[3].state.initialized = 1;
+    chains[3].state.proposal_index = 7;
+    chains[4].best_pose.translation[0] = 0.5;
+    let count = chains.len();
+    for (initial, current, violation, capacity, winner_id) in [
+        (None, -3., 0., 8, 3),
+        (None, -4., 0., 8, 4),
+        (None, -4., 1., 1, 4),
+        (Some(-4.), -4., 0., 1, 0),
+        (Some(f64::NAN), -4., 0., 1, 0),
+        (Some(f64::NEG_INFINITY), -4., 0., 1, 0),
+        (Some(f64::INFINITY), -4., 0., 0, 4),
+    ] {
+        let mut config = prepared.search_cfg.clone();
+        config.archive_capacity = capacity;
+        let task = ResidentTask {
+            prepared: &prepared,
+            config: &config,
+        };
+        chains[3].state.cur_total_energy = current;
+        chains[3].state.cur_max_box_violation = violation;
+        let decode = |chain_id, source, id| {
+            resident_snapshot_candidate(task, &chains[chain_id], source, pivot, 1e-4, id, chain_id)
+                .unwrap()
+        };
+        let mut bests = [initial.map(|objective| {
+            let mut best = decode(1, SnapshotPose::Best, 0);
+            best.energy.search_objective = objective;
+            best
+        })];
+        let mut pools = [Vec::new()];
+        let mut ids = [1];
+        let result = extract_resident_chunk_candidates(
+            &[task],
+            count,
+            pivot,
+            1e-4,
+            0,
+            &chains,
+            &mut pools,
+            &mut bests,
+            &mut ids,
+            &mut [vec![0; count]],
+            &mut [vec![None; count]],
+        );
+        assert_eq!(ids, [6]);
+        let winner = bests[0].as_ref().unwrap();
+        assert_eq!(winner.candidate_id, winner_id);
+        if winner_id == 0 {
+            assert_eq!(
+                winner.energy.search_objective.to_bits(),
+                initial.unwrap().to_bits()
+            );
+        } else if winner_id == 3 {
+            assert_eq!(*winner, decode(3, SnapshotPose::Best, 3));
+        } else {
+            assert_eq!(*winner, decode(3, SnapshotPose::Current(None), 4));
+        }
+        let pool_ids: Vec<_> = pools[0].iter().map(|c| c.candidate_id).collect();
+        if capacity == 0 {
+            assert!(result.unwrap_err().contains("max_modes must be positive"));
+            assert_eq!(pool_ids, [1, 3, 4, 5]);
+        } else {
+            result.unwrap();
+            if capacity == 1 {
+                assert_eq!(pool_ids, [if violation == 0. { 4 } else { 3 }]);
+            } else {
+                assert_eq!(pool_ids, [1, 3, 4, 5]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "CPU extraction microbenchmark, run with --release --ignored --nocapture"]
+fn benchmark_resident_chunk_extraction() {
+    use std::hint::black_box;
+
+    const CHAINS: usize = 256;
+    const PASSES: usize = 256;
+    let mut prepared = PreparedDock::prepare(&cpu_3ptb_args(9, BudgetValue::Explicit(48))).unwrap();
+    let pivot = prepared.system.kinematics.pivot_ref();
+    for (name, capacity) in [
+        ("descending", CHAINS),
+        ("infeasible", CHAINS),
+        ("ties", CHAINS),
+        ("mixed+cluster", 128),
+    ] {
+        prepared.search_cfg.archive_capacity = capacity;
+        let tasks = [ResidentTask::from(&prepared)];
+        let chains: Vec<_> = (0..CHAINS)
+            .map(|i| {
+                let energy = match name {
+                    "ties" => -1.0,
+                    "mixed+cluster" => -((i * 73 % CHAINS) as f32),
+                    _ => -(i as f32),
+                };
+                let mut snapshot = extraction_snapshot(&prepared, energy, name != "infeasible");
+                if name == "mixed+cluster" {
+                    snapshot.state.best_feasible = u32::from(i % 5 != 0);
+                    snapshot.state.initialized = 1;
+                    snapshot.state.cur_total_energy = energy + 1.0;
+                }
+                snapshot
+            })
+            .collect();
+        let mut pools = [Vec::with_capacity(2 * CHAINS)];
+        let mut bests = [None];
+        let mut accepts = [vec![0; CHAINS]];
+        let mut keys = [vec![None; CHAINS]];
+        let mut samples = Vec::new();
+        for sample in 0..10 {
+            let start = Instant::now();
+            for _ in 0..PASSES {
+                pools[0].clear();
+                bests[0] = None;
+                keys[0].fill(None);
+                extract_resident_chunk_candidates(
+                    &tasks,
+                    CHAINS,
+                    pivot,
+                    1e-4,
+                    0,
+                    black_box(&chains),
+                    &mut pools,
+                    &mut bests,
+                    &mut [1],
+                    &mut accepts,
+                    &mut keys,
+                )
+                .unwrap();
+                black_box((&pools, &bests));
+            }
+            if sample != 0 {
+                samples.push(start.elapsed().as_nanos() / (CHAINS * PASSES) as u128);
+            }
+        }
+        samples.sort_unstable();
+        println!("{name} ns/chain {samples:?}");
+    }
+}
+
+fn extraction_snapshot(
+    prepared: &PreparedDock,
+    energy: f32,
+    feasible: bool,
+) -> fd_cuda::McChainSnapshot {
+    let pose = LocalOptPoseF32 {
+        translation: [0.; 3],
+        orientation: [1., 0., 0., 0.],
+        torsions: vec![0.; prepared.ligand.active_torsion_count],
+    };
+    fd_cuda::McChainSnapshot {
+        state: fd_cuda::FdMcChainStateF32 {
+            has_best: 1,
+            best_feasible: u32::from(feasible),
+            best_total_energy: energy,
+            best_inter_energy: energy,
+            ..Default::default()
+        },
+        cur_pose: pose.clone(),
+        best_pose: pose,
+    }
+}
+
+#[test]
 fn lga_effort_summary_separates_energy_only_evaluations_from_local_solves() {
     let scratch = Scratch::new("fd-cli-lga-effort");
     let out_dir = &scratch.0;

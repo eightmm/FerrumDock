@@ -11655,6 +11655,9 @@ fn extract_resident_chunk_candidates(
             .map(|_| Instant::now());
         let tcfg = task.config;
         let previous_len = pools[t_idx].len();
+        // The pool only grows during extraction, so indices survive reallocations.
+        let mut best_in_pool = None;
+        let mut best_objective = bests[t_idx].as_ref().map(|b| b.energy.search_objective);
         let slice = &chains[t_idx * num_chains..(t_idx + 1) * num_chains];
         for (chain_id, snapshot) in slice.iter().enumerate() {
             let st = &snapshot.state;
@@ -11680,11 +11683,15 @@ fn extract_resident_chunk_candidates(
                     return;
                 };
                 next_ids[t_idx] += 1;
-                if bests[t_idx]
-                    .as_ref()
-                    .is_none_or(|b| candidate.energy.search_objective < b.energy.search_objective)
-                {
-                    bests[t_idx] = Some(candidate.clone());
+                let objective = candidate.energy.search_objective;
+                if best_objective.is_none_or(|best| objective < best) {
+                    best_objective = Some(objective);
+                    if !candidate.feasible {
+                        best_in_pool = None;
+                        bests[t_idx] = Some(candidate);
+                        return;
+                    }
+                    best_in_pool = Some(pools[t_idx].len());
                 }
                 if candidate.feasible {
                     pools[t_idx].push(candidate);
@@ -11706,6 +11713,10 @@ fn extract_resident_chunk_candidates(
                 push_pose(true);
             }
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
+        }
+        // Publish before audit or clustering can fail or replace the pool.
+        if let Some(index) = best_in_pool {
+            bests[t_idx] = Some(pools[t_idx][index].clone());
         }
         if task.prepared.cfg.opt_ins.audit_resident_candidates {
             candidate_audit::ingress(&pools[t_idx][previous_len..])?;
