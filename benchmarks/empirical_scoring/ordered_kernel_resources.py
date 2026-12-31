@@ -1,7 +1,8 @@
 """Offline K3a compiler resource comparison. Never loads a CUDA driver or launches a kernel.
 
 Entry static_shared_bytes is the ptxas smem counter. Dynamic shared memory
-is specified at launch and cannot be inferred from this report.
+is specified at launch and cannot be inferred from this report. Compare
+outlined helper frames by symbol; a new symbol has a zero baseline.
 
 Optional SASS counts describe static instructions in the compiled entry, including
 predicated sites and embedded routines. They cannot establish executed traffic,
@@ -120,20 +121,36 @@ def resources(log, arch):
     headers = re.findall(r"^ptxas info +: Compiling entry function '([^']+)' for '([^']+)'$", log, re.M)
     if headers != [(ENTRY, arch)]:
         raise ValueError('expected only the requested ordered entry and architecture')
-    result = {}
-    for role, name in [('entry', ENTRY), ('evaluator', EVAL)]:
-        header = rf'^ptxas info +: Function properties for {name}$'
-        matches = list(re.finditer(header, log, re.M))
-        if len(matches) != 1:
-            raise ValueError(f'missing or duplicate {role}')
-        tail = log[matches[0].end():]
+    result = {'helpers': {}}
+    frames = list(re.finditer(r'^ptxas info +: Function properties for (\S+)$', log, re.M))
+    if (len(frames) != log.count('Function properties for')
+            or len(frames) != log.count('bytes stack frame')):
+        raise ValueError('malformed or unpaired function resource report')
+    for match in frames:
+        name = match[1]
+        role = {ENTRY: 'entry', EVAL: 'evaluator'}.get(name)
+        group, key = (result, role) if role else (result['helpers'], name)
+        if key in group:
+            raise ValueError(f'duplicate function report: {name}')
+        tail = log[match.end():]
         frame = re.match(r'\n +([0-9]+) bytes stack frame, ([0-9]+) bytes spill stores, ([0-9]+) bytes spill loads\n', tail)
         if not frame:
-            raise ValueError(f'malformed {role} resource report')
-        result[role] = dict(zip(('stack_bytes', 'spill_store_bytes', 'spill_load_bytes'), map(int, frame.groups())))
+            raise ValueError(f'malformed {name} resource report')
+        group[key] = dict(zip(('stack_bytes', 'spill_store_bytes', 'spill_load_bytes'), map(int, frame.groups())))
         if role == 'entry':
             result[role].update(entry_resources(log, tail[frame.end():]))
+    if 'entry' not in result or 'evaluator' not in result:
+        raise ValueError('missing entry or evaluator')
     return result
+
+
+def increases(baseline, candidate):
+    changed = [f'{role}.{key}' for role in ('entry', 'evaluator')
+               for key, value in baseline[role].items() if candidate[role][key] > value]
+    for name, counters in sorted(candidate['helpers'].items()):
+        old = baseline['helpers'].get(name, {})
+        changed.extend(f'helpers.{name}.{key}' for key, value in counters.items() if value > old.get(key, 0))
+    return changed
 
 
 def compile_one(tool, arch, path, out):
@@ -178,9 +195,7 @@ def main():
         raise ValueError('ptxas changed during comparison')
     if args.cuobjdump and sha256(cuobjdump) != receipt['cuobjdump_sha256']:
         raise ValueError('cuobjdump changed during comparison')
-    receipt['increased'] = [f'{role}.{key}' for role in ('entry', 'evaluator')
-                            for key, value in receipt['baseline'][role].items()
-                            if receipt['candidate'][role][key] > value]
+    receipt['increased'] = increases(receipt['baseline'], receipt['candidate'])
     (out / 'comparison.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(json.dumps(receipt))
 

@@ -150,6 +150,22 @@ class SassTests(unittest.TestCase):
 
 
 class ResourceTests(unittest.TestCase):
+    def test_new_and_existing_outlined_helpers_are_included_in_gate(self):
+        helper = ('ptxas info    : Function properties for extra.helper$1\n'
+                  '    0 bytes stack frame, 4 bytes spill stores, 0 bytes spill loads\n')
+        base = probe.resources(LOG, 'sm_120')
+        candidate = probe.resources(LOG + helper, 'sm_120')
+        changed = probe.resources(LOG + helper.replace('4 bytes', '8 bytes'), 'sm_120')
+        expected = ['helpers.extra.helper$1.spill_store_bytes']
+        self.assertEqual(probe.increases(base, candidate), expected)
+        self.assertEqual(probe.increases(candidate, changed), expected)
+        self.assertEqual(probe.increases(changed, base), [])
+        self.assertEqual(probe.increases(base, probe.resources(LOG + helper.replace('4 bytes', '0 bytes'), 'sm_120')), [])
+        for bad in (helper + helper, helper.replace('4 bytes', '-1 bytes'),
+                    helper.replace('extra.helper$1', ''), helper.splitlines(keepends=True)[1]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                probe.resources(LOG + bad, 'sm_120')
+
     def test_entry_and_helper_are_distinct(self):
         got = probe.resources(LOG, 'sm_120')
         self.assertEqual(got['entry'], dict(stack_bytes=624, spill_store_bytes=528,
