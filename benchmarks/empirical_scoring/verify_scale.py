@@ -48,6 +48,14 @@ def check_inputs(m, task, summary, library, receptors):
             and m['box']['size_angstrom'] == box['size'], f'{key}: receptor or physical box')
 
 
+STAGED_FLAG = '--staged-opt00-workspace'
+STAGED_OVERRIDE = 'staged_opt00_workspace'
+
+
+def _is_staged_flag(flag):
+    return flag == STAGED_FLAG or flag.startswith(f'{STAGED_FLAG}=')
+
+
 def ordered_mapping(expect_staged_opt00_workspace):
     require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
     if expect_staged_opt00_workspace:
@@ -55,17 +63,72 @@ def ordered_mapping(expect_staged_opt00_workspace):
     return 'ordered-pair-warp4-per-chain'
 
 
+def check_plan_workspace(plan, expect_staged_opt00_workspace):
+    require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
+    require(isinstance(plan, dict), 'invalid plan')
+    has_flags = 'flags' in plan
+    flags = plan.get('flags')
+    override_present = 'override' in plan and plan['override'] is not None
+    override = plan.get('override')
+    if expect_staged_opt00_workspace:
+        require(has_flags and isinstance(flags, list) and all(isinstance(f, str) for f in flags),
+                'missing or invalid plan flags')
+        for flag in ('--ordered-pair-gradients', '--resident-mc'):
+            require(flags.count(flag) == 1, f'expected one {flag} in plan flags')
+        for flag, value in (('--backend', 'cuda'), ('--optimizer', 'opt00')):
+            require(flags.count(flag) == 1 and flags[flags.index(flag)+1:][:1] == [value],
+                    f'expected {flag} {value} in plan flags')
+        require('--ragged-mc' not in flags, 'staged OPT00 workspace plan forbids --ragged-mc')
+        staged_flags = [f for f in flags if _is_staged_flag(f)]
+        require(staged_flags == [STAGED_FLAG], 'plan flags must opt in to --staged-opt00-workspace')
+        require(isinstance(override, dict) and list(override) == [STAGED_OVERRIDE] and
+                override[STAGED_OVERRIDE] is True,
+                'plan override must opt in to staged_opt00_workspace')
+        require(plan.get('soak_hours') is None, 'staged OPT00 workspace plan forbids soak_hours')
+        require(plan.get('width_series', False) is False, 'staged OPT00 workspace plan forbids width_series')
+        return
+    # Preserve genuine legacy ordinary controls (absent override or non-staged
+    # single-axis override; absent flags only for stripped legacy fixtures)
+    # while rejecting unexpected staged opt-in or malformed fields.
+    if has_flags:
+        require(isinstance(flags, list) and all(isinstance(f, str) for f in flags),
+                'invalid plan flags')
+        require(not any(_is_staged_flag(f) for f in flags),
+                'unexpected --staged-opt00-workspace in plan flags')
+    if override_present:
+        require(isinstance(override, dict), 'invalid plan override')
+        require(STAGED_OVERRIDE not in override,
+                'unexpected staged_opt00_workspace in plan override')
+
+
 def check_batch_mapping(batch, expect_staged_opt00_workspace):
     mapping = ordered_mapping(expect_staged_opt00_workspace)
+    require(isinstance(batch, dict), 'invalid batch manifest')
+    batches = batch.get('batches')
+    if isinstance(batches, dict):
+        require(STAGED_OVERRIDE not in batches, 'misplaced staged_opt00_workspace in batch manifest')
     # The screen writer emits trial flags in configuration and only counters in batches.
     config = batch.get('configuration')
     require(isinstance(config, dict), 'missing or invalid batch configuration')
     require(config.get('ordered_pair_gradients') is True, 'expected ordered_pair_gradients')
     if expect_staged_opt00_workspace:
-        require(config.get('staged_opt00_workspace') is True, 'expected staged_opt00_workspace')
+        require(config.get(STAGED_OVERRIDE) is True, 'expected staged_opt00_workspace')
     else:
-        require('staged_opt00_workspace' not in config, 'unexpected staged_opt00_workspace')
+        require(STAGED_OVERRIDE not in config, 'unexpected staged_opt00_workspace')
     require(config.get('cuda_mapping') == mapping, 'wrong batch cuda_mapping')
+
+
+def check_warm_batch(root, expect_staged_opt00_workspace):
+    require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
+    warm_dir = root / 'warm'
+    warm_manifest = warm_dir / 'batch_manifest.json'
+    if not expect_staged_opt00_workspace and not warm_dir.exists():
+        # Legacy ordinary controls may archive only measured sizes without warm/.
+        return None
+    require(warm_manifest.is_file(), 'missing warm batch manifest')
+    data = warm_manifest.read_bytes()
+    check_batch_mapping(json.loads(data), expect_staged_opt00_workspace)
+    return hashlib.sha256(data).hexdigest()
 
 
 def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspace=False):
@@ -251,12 +314,13 @@ def main(argv=None):
     p.add_argument('--restart', type=Path, help='check recovered output against the original single-size plan')
     p.add_argument('--expected-revision', help='require exact full Git SHA and clean provenance on every measured row')
     p.add_argument('--expect-staged-opt00-workspace', action='store_true',
-                   help='require staged OPT00 workspace in each measured batch and its ordered CUDA mapping on every row')
+                   help='require staged OPT00 workspace in plan, warm batch, each measured batch and every row')
     p.add_argument('--allow-oom-recovery', action='store_true',
                    help='allow nonzero workspace_oom_splits or workspace_oom_exact_retries for intentional recovery/replay')
     args = p.parse_args(argv)
     require(not args.out.exists(), 'provide a new output file')
     plan = json.loads((args.root/'plan.json').read_text())
+    check_plan_workspace(plan, args.expect_staged_opt00_workspace)
     if args.expect_staged_opt00_workspace:
         require(plan['sizes'], 'staged OPT00 workspace verification needs measured rows')
     if args.expected_revision is not None:
@@ -284,6 +348,9 @@ def main(argv=None):
     multi = plan.get('multi', False)
     records = [json.loads(line) for line in (args.root/'verified.jsonl').read_text().splitlines()]
     require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'wrong scale run roster')
+    if isinstance(records[0], dict) and isinstance(records[0].get('batches'), dict):
+        require(STAGED_OVERRIDE not in records[0]['batches'], 'misplaced staged_opt00_workspace in warm record')
+    warm_digest = check_warm_batch(args.root, args.expect_staged_opt00_workspace)
     if args.source:
         require(digest(args.source) == plan['source'], 'source hash mismatch')
         source = json.loads(args.source.read_text())['tasks']
@@ -308,6 +375,7 @@ def main(argv=None):
                                multi=multi, source_verified=bool(args.source),
                                oom_recovery_allowed=args.allow_oom_recovery,
                                expect_staged_opt00_workspace=args.expect_staged_opt00_workspace,
+                               warm_batch_verified=warm_digest is not None, warm_batch_sha256=warm_digest,
                                expected_revision=args.expected_revision,
                                plan_sha256=digest(args.root/'plan.json'),
                                records_sha256=digest(args.root/'verified.jsonl')))

@@ -194,6 +194,8 @@ class WaveControls(unittest.TestCase):
             for arm in ('base', 'candidate'):
                 folder = root/arm
                 (folder/'1').mkdir(parents=True)
+                (folder/'warm').mkdir()
+                (folder/'warm/batch_manifest.json').write_text('{}')
                 batch = dict(stage_timing_ms=dict(prepare_ms_total=1))
                 (folder/'1/batch_manifest.json').write_text(json.dumps(batch))
                 flags = ['--ordered-pair-gradients']
@@ -207,7 +209,8 @@ class WaveControls(unittest.TestCase):
                               sha256=digest(folder/'1/results.parquet'))
                 proof = dict(identity, reports=[record], expected_revision=revision, verifier='v',
                              source_verified=True, oom_recovery_allowed=False,
-                             expect_staged_opt00_workspace=arm == 'candidate',
+                             expect_staged_opt00_workspace=arm == 'candidate', warm_batch_verified=True,
+                             warm_batch_sha256=digest(folder/'warm/batch_manifest.json'),
                              plan_sha256=digest(folder/'plan.json'), records_sha256=digest(folder/'verified.jsonl'))
                 (root/(arm+'.json')).write_text(json.dumps(proof))
 
@@ -220,7 +223,8 @@ class WaveControls(unittest.TestCase):
                 report = compare_builds(*args, staged_trial=True)
                 self.assertEqual(report['revision'], revision)
                 self.assertEqual(report['identity']['binary'], digest(exe))
-                for change in [dict(oom_recovery_allowed=True), dict(expected_revision=None),
+                for change in [dict(warm_batch_sha256='changed'), dict(warm_batch_verified=False),
+                               dict(oom_recovery_allowed=True), dict(expected_revision=None),
                                dict(expect_staged_opt00_workspace=False), dict(expected_revision='b'*40),
                                dict(reports=[dict(record, restart_summary_sha256='r')])]:
                     (root/'candidate.json').write_text(json.dumps(dict(proof, **change)))

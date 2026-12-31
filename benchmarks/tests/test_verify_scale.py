@@ -45,6 +45,83 @@ def result_row(mapping):
                 poses_sdf=files['poses.sdf'], poses_pdbqt=files['poses.pdbqt'], scores_tsv=scores)
 
 
+ORDINARY_FLAGS = ['--backend', 'cuda', '--resident-mc', '--ordered-pair-gradients', '--optimizer', 'opt00']
+STAGED_FLAGS = [*ORDINARY_FLAGS, '--staged-opt00-workspace']
+
+
+def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measured=False,
+                   include_warm=True, plan_extra=None, plan_drop=(), warm_batch_override=None,
+                   warm_record=None):
+    library = root / 'library'
+    library.write_text('row 0 a b c ligand pdbqt\n')
+    ptx = root / 'kernel.ptx'
+    ptx.write_text('fixture')
+    plan = dict(
+        sizes=[1],
+        binary='binary',
+        library=verify_scale.digest(library),
+        flags=list(STAGED_FLAGS if staged_plan else ORDINARY_FLAGS),
+    )
+    if staged_plan:
+        plan['override'] = {'staged_opt00_workspace': True}
+        plan['width_series'] = False
+    if plan_extra:
+        plan.update(plan_extra)
+    for key in plan_drop:
+        plan.pop(key, None)
+    (root / 'plan.json').write_text(json.dumps(plan))
+
+    task = dict(task_id='t', seed=7, ligand_row=0, receptor=str(library), box_json=str(root / 'box'))
+    (root / 'box').write_text(json.dumps(dict(center=[0]*3, size=[20]*3)))
+    (root / '1.json').write_text(json.dumps(dict(tasks=[task])))
+
+    if include_warm:
+        warm = root / 'warm'
+        warm.mkdir()
+        warm_batch = (dict(configuration=batch_config(staged_warm), batches=dict(workspace_oom_splits=0))
+                      if warm_batch_override is None else warm_batch_override)
+        (warm / 'batch_manifest.json').write_text(json.dumps(warm_batch))
+
+    folder = root / '1'
+    folder.mkdir()
+    db = folder / 'results.parquet'
+    db.write_bytes(b'fixture')
+    record = dict(name='1', count=1, manifest_sha256=verify_scale.digest(root / '1.json'),
+                  result_sha256=verify_scale.digest(db))
+    warm_entry = dict(name='warm') if warm_record is None else warm_record
+    (root / 'verified.jsonl').write_text(json.dumps(warm_entry) + '\n' + json.dumps(record))
+
+    row = result_row(STAGED if staged_measured else ORDERED)
+    manifest = json.loads(row['manifest_json'])
+    manifest['cuda_execution']['ptx_sha256'] = verify_scale.digest(ptx)
+    manifest['inputs'] = dict(
+        ligand=dict(molecule_id='t', fdmol_path='library#row=0', fdmol_sha256='ligand',
+                    pdbqt_sha256='pdbqt'),
+        receptor=dict(fdmol_path=str(library), fdmol_sha256=plan['library']))
+    manifest['box'] = dict(center_angstrom=[0]*3, size_angstrom=[20]*3)
+    row['manifest_json'] = json.dumps(manifest)
+    batch = dict(configuration=batch_config(staged_measured), batches=dict(workspace_oom_splits=0),
+                 tasks=[dict(task, ligand='library#row=0', status='completed', modes_written=3,
+                             total_evaluations=20000, best_reported_score=-3)],
+                 result_db_sha256=record['result_sha256'], stage_timing_ms=dict(total_evaluations=20000))
+    (folder / 'batch_manifest.json').write_text(json.dumps(batch))
+    return library, ptx, row
+
+
+def run_cli(root, library, ptx, row, extra_args=(), out_name='report.json'):
+    arrow = MagicMock(__version__='fixture')
+    parquet = arrow.parquet.ParquetFile.return_value
+    parquet.metadata.num_rows = parquet.metadata.num_row_groups = 1
+    block = MagicMock()
+    block.to_pylist.return_value = [row]
+    parquet.iter_batches.return_value = [block]
+    out = root / out_name
+    argv = [str(root), str(out), '--library', str(library), '--ptx', str(ptx), *extra_args]
+    with patch.dict(sys.modules, {'pyarrow': arrow, 'pyarrow.parquet': arrow.parquet}):
+        verify_scale.main(argv)
+    return json.loads(out.read_text())
+
+
 class VerifyScaleWorkspace(unittest.TestCase):
     def test_batch_requires_exact_flags_and_mapping(self):
         for staged in (False, True):
@@ -97,49 +174,156 @@ class VerifyScaleWorkspace(unittest.TestCase):
                 verify_scale.validate(row, *args, **options)
 
     def test_cli_propagates_expectation_to_measured_rows(self):
-        arrow = MagicMock(__version__='fixture')
-        modules = {'pyarrow': arrow, 'pyarrow.parquet': arrow.parquet}
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules):
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            folder = root / '1'
-            folder.mkdir()
-            library = root / 'library'
-            library.write_text('row 0 a b c ligand pdbqt\n')
-            ptx = root / 'kernel.ptx'
-            ptx.write_text('fixture')
-            plan = dict(sizes=[1], binary='binary', library=verify_scale.digest(library))
-            (root / 'plan.json').write_text(json.dumps(plan))
-            task = dict(task_id='t', seed=7, ligand_row=0, receptor=str(library), box_json=str(root / 'box'))
-            (root / 'box').write_text(json.dumps(dict(center=[0]*3, size=[20]*3)))
-            (root / '1.json').write_text(json.dumps(dict(tasks=[task])))
-            db = folder / 'results.parquet'
-            db.write_bytes(b'fixture')
-            record = dict(name='1', count=1, manifest_sha256=verify_scale.digest(root / '1.json'),
-                          result_sha256=verify_scale.digest(db))
-            (root / 'verified.jsonl').write_text('{"name":"warm"}\n' + json.dumps(record))
-            row = result_row(STAGED)
-            manifest = json.loads(row['manifest_json'])
-            manifest['cuda_execution']['ptx_sha256'] = verify_scale.digest(ptx)
-            manifest['inputs'] = dict(
-                ligand=dict(molecule_id='t', fdmol_path='library#row=0', fdmol_sha256='ligand',
-                            pdbqt_sha256='pdbqt'),
-                receptor=dict(fdmol_path=str(library), fdmol_sha256=plan['library']))
-            manifest['box'] = dict(center_angstrom=[0]*3, size_angstrom=[20]*3)
-            row['manifest_json'] = json.dumps(manifest)
-            batch = dict(configuration=batch_config(True), batches=dict(workspace_oom_splits=0),
-                         tasks=[dict(task, ligand='library#row=0', status='completed', modes_written=3,
-                                     total_evaluations=20000, best_reported_score=-3)],
-                         result_db_sha256=record['result_sha256'], stage_timing_ms=dict(total_evaluations=20000))
-            (folder / 'batch_manifest.json').write_text(json.dumps(batch))
-            # Exercise the real verifier without a PyArrow installation.
-            parquet = arrow.parquet.ParquetFile.return_value
-            parquet.metadata.num_rows = parquet.metadata.num_row_groups = 1
-            block = MagicMock()
-            block.to_pylist.return_value = [row]
-            parquet.iter_batches.return_value = [block]
-            out = root / 'report.json'
-            argv = [str(root), str(out), '--library', str(library), '--ptx', str(ptx)]
+            library, ptx, row = make_scale_run(root, staged_plan=True, staged_warm=True, staged_measured=True)
+            with self.assertRaisesRegex(ValueError, 'staged-opt00-workspace'):
+                run_cli(root, library, ptx, row)
+            report = run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+            self.assertIs(report['expect_staged_opt00_workspace'], True)
+            self.assertIs(report['warm_batch_verified'], True)
+            self.assertEqual(report['warm_batch_sha256'], verify_scale.digest(root/'warm/batch_manifest.json'))
+
+    def test_staged_cli_rejects_conflicting_plan_flags_or_override(self):
+        cases = [
+            ('missing_flags', dict(plan_drop=('flags',)), 'plan flags'),
+            ('flags_missing_staged', dict(plan_extra=dict(flags=list(ORDINARY_FLAGS))), '--staged-opt00-workspace'),
+            ('flags_missing_ordered', dict(plan_extra=dict(flags=['--staged-opt00-workspace'])),
+             '--ordered-pair-gradients'),
+            ('duplicate_staged_flag', dict(plan_extra=dict(flags=[*STAGED_FLAGS, '--staged-opt00-workspace'])),
+             '--staged-opt00-workspace'),
+            ('equals_staged_flag', dict(plan_extra=dict(flags=[*ORDINARY_FLAGS, '--staged-opt00-workspace=true'])),
+             '--staged-opt00-workspace'),
+            ('ragged_flag', dict(plan_extra=dict(flags=[*STAGED_FLAGS, '--ragged-mc'])), '--ragged-mc'),
+            ('cpu', dict(plan_extra=dict(flags=['cpu' if f == 'cuda' else f for f in STAGED_FLAGS])), '--backend'),
+            ('wrong_opt', dict(plan_extra=dict(flags=[*STAGED_FLAGS, '--optimizer', 'opt01'])), '--optimizer'),
+            ('missing_resident', dict(plan_extra=dict(flags=[f for f in STAGED_FLAGS if f != '--resident-mc'])),
+             '--resident-mc'),
+            ('missing_override', dict(plan_drop=('override',)), 'plan override'),
+            ('wrong_override_axis', dict(plan_extra=dict(override={'streams': 16})), 'plan override'),
+            ('non_bool_override', dict(plan_extra=dict(override={'staged_opt00_workspace': 1})), 'plan override'),
+            ('false_override', dict(plan_extra=dict(override={'staged_opt00_workspace': False})), 'plan override'),
+            ('multi_axis_override', dict(plan_extra=dict(override={'staged_opt00_workspace': True, 'streams': 16})),
+             'plan override'),
+            ('soak_with_staged', dict(plan_extra=dict(soak_hours=1)), 'soak_hours'),
+            ('width_series_with_staged', dict(plan_extra=dict(width_series=True)), 'width_series'),
+        ]
+        for label, kwargs, pattern in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                library, ptx, row = make_scale_run(
+                    root, staged_plan=True, staged_warm=True, staged_measured=True, **kwargs)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+
+    def test_ordinary_cli_rejects_unexpected_staged_plan_or_malformed_fields(self):
+        cases = [
+            ('staged_flag', dict(plan_extra=dict(flags=list(STAGED_FLAGS))), 'unexpected --staged-opt00-workspace'),
+            ('staged_flag_eq', dict(plan_extra=dict(flags=[*ORDINARY_FLAGS, '--staged-opt00-workspace=false'])),
+             'unexpected --staged-opt00-workspace'),
+            ('staged_override_true', dict(plan_extra=dict(override={'staged_opt00_workspace': True})),
+             'unexpected staged_opt00_workspace'),
+            ('staged_override_false', dict(plan_extra=dict(override={'staged_opt00_workspace': False})),
+             'unexpected staged_opt00_workspace'),
+            ('staged_override_mixed', dict(plan_extra=dict(override={'streams': 16, 'staged_opt00_workspace': None})),
+             'unexpected staged_opt00_workspace'),
+            ('malformed_flags_none', dict(plan_extra=dict(flags=None)), 'invalid plan flags'),
+            ('malformed_flags_str', dict(plan_extra=dict(flags='--staged-opt00-workspace')), 'invalid plan flags'),
+            ('malformed_override_list', dict(plan_extra=dict(override=['staged_opt00_workspace'])),
+             'invalid plan override'),
+            ('malformed_override_bool', dict(plan_extra=dict(override=True)), 'invalid plan override'),
+        ]
+        for label, kwargs, pattern in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                library, ptx, row = make_scale_run(
+                    root, staged_plan=False, staged_warm=False, staged_measured=False, **kwargs)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    run_cli(root, library, ptx, row)
+
+    def test_warm_batch_must_match_workspace_mode(self):
+        # Staged mode rejects ordinary warm batch, missing warm dir, empty warm dir, and misplaced counters.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(root, staged_plan=True, staged_warm=False, staged_measured=True)
+            with self.assertRaisesRegex(ValueError, 'expected staged_opt00_workspace'):
+                run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(
+                root, staged_plan=True, staged_warm=True, staged_measured=True, include_warm=False)
+            with self.assertRaisesRegex(ValueError, 'missing warm batch manifest'):
+                run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+            (root / 'warm').mkdir()
+            with self.assertRaisesRegex(ValueError, 'missing warm batch manifest'):
+                run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_warm = dict(configuration=batch_config(True),
+                            batches=dict(workspace_oom_splits=0, staged_opt00_workspace=True))
+            library, ptx, row = make_scale_run(
+                root, staged_plan=True, staged_warm=True, staged_measured=True, warm_batch_override=bad_warm)
+            with self.assertRaisesRegex(ValueError, 'misplaced staged_opt00_workspace'):
+                run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(
+                root, staged_plan=True, staged_warm=True, staged_measured=True,
+                warm_record=dict(name='warm', batches=dict(staged_opt00_workspace=True)))
+            with self.assertRaisesRegex(ValueError, 'misplaced staged_opt00_workspace'):
+                run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
+
+        # Ordinary mode rejects staged warm batch and empty warm directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(root, staged_plan=False, staged_warm=True, staged_measured=False)
             with self.assertRaisesRegex(ValueError, 'unexpected staged_opt00_workspace'):
-                verify_scale.main(argv)
-            verify_scale.main([*argv, '--expect-staged-opt00-workspace'])
-            self.assertIs(json.loads(out.read_text())['expect_staged_opt00_workspace'], True)
+                run_cli(root, library, ptx, row)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(
+                root, staged_plan=False, staged_warm=False, staged_measured=False, include_warm=False)
+            (root / 'warm').mkdir()
+            with self.assertRaisesRegex(ValueError, 'missing warm batch manifest'):
+                run_cli(root, library, ptx, row)
+
+    def test_ordinary_mode_preserves_genuine_legacy_controls(self):
+        # 1. Pre-override legacy ordinary control (ordinary flags, no override key, ordinary warm batch).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, ptx, row = make_scale_run(root, staged_plan=False, staged_warm=False, staged_measured=False)
+            report = run_cli(root, library, ptx, row)
+            self.assertIs(report['expect_staged_opt00_workspace'], False)
+            self.assertIs(report['warm_batch_verified'], True)
+
+        # 2. Ordinary control with a non-staged single-axis override (e.g. streams or reuse_workspaces).
+        for override, extra in (
+                ({'streams': 16}, {'width_series': False}),
+                ({'reuse_workspaces': True}, {'width_series': False}),
+                ({'max_inflight': 16}, {'width_series': True}),
+        ):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                library, ptx, row = make_scale_run(
+                    root, staged_plan=False, staged_warm=False, staged_measured=False,
+                    plan_extra=dict(override=override, **extra))
+                report = run_cli(root, library, ptx, row)
+                self.assertIs(report['expect_staged_opt00_workspace'], False)
+                self.assertIs(report['warm_batch_verified'], True)
+
+        # 3. Legacy ordinary control archived without warm/ directory or without plan flags.
+        for label, kwargs in (
+                ('no_warm_dir', dict(include_warm=False)),
+                ('no_plan_flags', dict(include_warm=False, plan_drop=('flags',))),
+        ):
+            with self.subTest(legacy=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                library, ptx, row = make_scale_run(
+                    root, staged_plan=False, staged_warm=False, staged_measured=False, **kwargs)
+                report = run_cli(root, library, ptx, row)
+                self.assertIs(report['expect_staged_opt00_workspace'], False)
+                self.assertIs(report['warm_batch_verified'], False)

@@ -33,6 +33,9 @@ def compare_builds(root, binaries, reader, size, *, reference=None, staged_trial
         common = (effort, plan['inputs'], plan['script'], flags, proof['verifier'])
         if staged_trial:
             record, = proof['reports']
+            require(proof.get('warm_batch_verified') is True and
+                    proof.get('warm_batch_sha256') == sha(folder/'warm/batch_manifest.json'),
+                    'missing or changed warm batch')
             revision = proof.get('expected_revision')
             require(revision and check_build(*record['build'], expected_revision=revision) and
                     record.get('embedded_clean_revision') is True and
