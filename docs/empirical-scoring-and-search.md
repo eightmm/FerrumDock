@@ -376,6 +376,18 @@ score. The saved nine cannot distinguish failure to generate from loss
 before output. Inspect the pre-ranking pool before attributing the 22
 persistent misses to initialization. No RMSD or PB labels were recomputed.
 
+None of the 558 flexible G5/G6 task directories contained an empirical
+pool. A **separate** historical Q24 analysis (`q24-nested2`, `q24-inputs1`)
+checked nested widths 20/32/50 on the 22 selected targets. Among 66 trials
+(seeds 42–44), Q24 Top-1 and Top-9 hit 1 and 4 times at width 20. A hit
+existed in 15/66 pools of 20, 23/66 of 32 and 28/66 of 50. These last
+three counts precede ranking, not improvements in ranked outcomes. Across
+all 93 flexible targets both PDBQT digests matched. Comparing FDMOL bytes
+by line, every ligand differed only in `molecule_id`; 87 receptors differed
+only in `preparation_options`, six were identical. Q24 also used a different
+binary, ordered mapping and no polish. Do not transfer Q24's failure
+breakdown to the original runs or use this selected set for blind claims.
+
 ### Reproduction Commands
 
 ```sh

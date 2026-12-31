@@ -72,11 +72,17 @@ observations including repetitions and both schedules) agreed. This is not a
 proof of atomic reproducibility, of the numerical bound for arbitrary inputs,
 or of end-to-end speed. No bundled PTX change.
 
-`atom-first1` compared initial coordinates, atom gradients, chart gradients,
-energy fields and RNG at **one** evaluation, zero proposals. For each of
-atomic and ordered, 4 fixtures × seeds 32–63 × 32 chains × 11 comparisons
-against the first of 12 runs gave 45,056 matches, no failed initializations.
-This does not locate the first later divergence or clear the CR07 failures.
+**Correction (2027-01-01):** discard the `atom-first1` coordinate and
+atom-gradient comparison and its corresponding artifact columns. All four
+fixtures have ≤64 atoms (12/19/39/49). `fd_vina_mc_chunk_warp_f32` selects
+per-warp shared coordinates and gradients for these sizes. The host probe
+read unused global scratch, not a copy of those shared arrays; even a
+nonzero buffer is not evidence. The separate `grad-first1` read chart
+gradients from `work_vecs`, energy fields and RNG at **one** evaluation,
+zero proposals. For each of atomic and ordered, four fixtures × seeds
+32–63 × 32 chains × 11 comparisons against the first of 12 runs gave
+45,056 matches. This does not locate the first later divergence or clear
+CR07. Require explicit device export and positive write checks for atom data.
 
 ## Early rejection experiments (2027-01-01)
 
