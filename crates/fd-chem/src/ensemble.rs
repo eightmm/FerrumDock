@@ -299,12 +299,21 @@ pub fn load_bounded_member(
 /// Validate an archived ligand with the same graph, path and storage limits as a disk member.
 /// The referenced PDBQT comes from the archive, never from the original filesystem.
 pub fn packed_ligand(manifest: Vec<u8>, pdbqt: Vec<u8>) -> Result<PreparedMolecule, PrepareError> {
+    Ok(packed_ligand_snapshot(manifest, pdbqt)?.molecule)
+}
+
+/// Validate an archived ligand and return the exact input allocations to
+/// callers retaining provenance bytes, without cloning either payload.
+pub fn packed_ligand_snapshot(
+    manifest: Vec<u8>,
+    pdbqt: Vec<u8>,
+) -> Result<crate::molecule::PreparedSnapshot, PrepareError> {
     let role = MoleculeRole::Ligand;
     let member = crate::molecule::parse_snapshot(manifest, &member_limits(role), |_, _| Ok(pdbqt))?;
     if member.molecule.provenance.role != role {
         return Err(PrepareError::RoleMismatch { expected: role });
     }
-    Ok(member.molecule)
+    Ok(member)
 }
 
 fn member_limits(role: MoleculeRole) -> SnapshotLimits {

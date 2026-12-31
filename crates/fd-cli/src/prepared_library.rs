@@ -25,7 +25,7 @@ use fd_optim::cache::{sha256, Digest256};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) const HELP: &str = concat!(
@@ -336,6 +336,9 @@ fn parse_library_manifest(text: &str) -> Result<Manifest, String> {
 pub(crate) struct Library {
     root: PathBuf,
     manifest: Manifest,
+    #[cfg(target_os = "linux")]
+    pack: File,
+    #[cfg(not(target_os = "linux"))]
     pack: std::sync::Mutex<File>,
 }
 
@@ -365,9 +368,13 @@ impl PackedRow {
 
     pub(crate) fn load_with_pdbqt(&self) -> Result<(PreparedMolecule, Vec<u8>, Vec<u8>), String> {
         let (manifest, pdbqt) = self.0.read_row(self.1)?;
-        let ligand = ensemble::packed_ligand(manifest.clone(), pdbqt.clone())
+        let snapshot = ensemble::packed_ligand_snapshot(manifest, pdbqt)
             .map_err(|e| format!("{}: {e}", self.label()))?;
-        Ok((ligand, manifest, pdbqt))
+        Ok((
+            snapshot.molecule,
+            snapshot.manifest_bytes,
+            snapshot.pdbqt_bytes,
+        ))
     }
 }
 
@@ -401,8 +408,52 @@ impl Library {
         Ok(Self {
             root,
             manifest,
+            #[cfg(target_os = "linux")]
+            pack,
+            #[cfg(not(target_os = "linux"))]
             pack: std::sync::Mutex::new(pack),
         })
+    }
+
+    /// Read the contiguous pair directly into its two final buffers. The
+    /// positional read lets concurrent workers share the open file without
+    /// a cursor lock. Short reads can end inside either payload.
+    #[cfg(target_os = "linux")]
+    fn read_pair(
+        &self,
+        mut offset: u64,
+        fdmol: &mut [u8],
+        pdbqt: &mut [u8],
+    ) -> std::io::Result<()> {
+        use std::io::{ErrorKind, IoSliceMut};
+
+        let mut pair = [IoSliceMut::new(fdmol), IoSliceMut::new(pdbqt)];
+        let mut remaining = &mut pair[..];
+        while !remaining.is_empty() {
+            match rustix::io::preadv(&self.pack, remaining, offset) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    IoSliceMut::advance_slices(&mut remaining, n);
+                    offset = offset.checked_add(n as u64).ok_or(ErrorKind::InvalidData)?;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_pair(&self, offset: u64, fdmol: &mut [u8], pdbqt: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut pack = self
+            .pack
+            .lock()
+            .map_err(|_| std::io::Error::other("pack cursor poisoned"))?;
+        pack.seek(SeekFrom::Start(offset))?;
+        pack.read_exact(fdmol)?;
+        pack.read_exact(pdbqt)
     }
 
     fn read_row(&self, ordinal: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -413,12 +464,8 @@ impl Library {
             .ok_or_else(|| format!("row {ordinal} out of range"))?;
         let mut fdmol = vec![0u8; row.fdmol_len as usize];
         let mut pdbqt = vec![0u8; row.pdbqt_len as usize];
-        let mut pack = self.pack.lock().map_err(|_| "pack cursor poisoned")?;
-        pack.seek(SeekFrom::Start(row.offset))
-            .and_then(|_| pack.read_exact(&mut fdmol))
-            .and_then(|_| pack.read_exact(&mut pdbqt))
+        self.read_pair(row.offset, &mut fdmol, &mut pdbqt)
             .map_err(|e| format!("row {ordinal}: pack read: {e}"))?;
-        drop(pack);
         if sha256(&fdmol) != row.fdmol_sha || sha256(&pdbqt) != row.pdbqt_sha {
             return Err(format!("row {ordinal}: hash mismatch"));
         }
@@ -490,5 +537,102 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         _ => Err(usage()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scratch::Scratch;
+    use std::sync::Arc;
+
+    fn library() -> (Scratch, Arc<Library>) {
+        let scratch = Scratch::new("fd-pack-reader");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        let mut list = String::new();
+        for name in ["3ptb", "1stp", "1hsg", "10gs"] {
+            let dir = scratch.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            for file in ["ligand.fdmol", "ligand.pdbqt"] {
+                fs::copy(fixtures.join(name).join(file), dir.join(file)).unwrap();
+            }
+            writeln!(list, "{name}/ligand.fdmol").unwrap();
+        }
+        let path = scratch.0.join("list");
+        fs::write(&path, list).unwrap();
+        let (root, _) = build(&path, &scratch.0.join("library")).unwrap();
+        let library = Arc::new(Library::open(&root).unwrap());
+        (scratch, library)
+    }
+
+    #[test]
+    fn packed_loads_preserve_payloads_and_row_identity() {
+        let (scratch, library) = library();
+        for ordinal in [3, 0, 2, 1, 3] {
+            let row = library.row(ordinal).unwrap();
+            let entry = &library.manifest.rows[ordinal];
+            let source = scratch.0.join(&entry.path);
+            let (ligand, manifest) = row.load().unwrap();
+            let (retained, with_manifest, pdbqt) = row.load_with_pdbqt().unwrap();
+            assert_eq!(
+                ligand.provenance.molecule_id,
+                retained.provenance.molecule_id
+            );
+            assert_eq!(manifest, fs::read(&source).unwrap());
+            assert_eq!(manifest, with_manifest);
+            assert_eq!(pdbqt, fs::read(source.with_extension("pdbqt")).unwrap());
+            assert_eq!(row.byte_len(), Some((manifest.len() + pdbqt.len()) as u64));
+            assert_eq!(
+                row.verified_identity().unwrap(),
+                format!(
+                    "{}:{}#row={ordinal}",
+                    library.manifest.rows_sha,
+                    library.root.join(PACK_NAME).display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn packed_snapshot_returns_the_original_allocations() {
+        let (_scratch, library) = library();
+        let (manifest, pdbqt) = library.read_row(0).unwrap();
+        let pointers = (manifest.as_ptr(), pdbqt.as_ptr());
+        let snapshot = ensemble::packed_ligand_snapshot(manifest, pdbqt).unwrap();
+        assert_eq!(
+            pointers,
+            (
+                snapshot.manifest_bytes.as_ptr(),
+                snapshot.pdbqt_bytes.as_ptr()
+            )
+        );
+    }
+
+    #[test]
+    fn packed_reads_recheck_both_payloads_after_open() {
+        let (_scratch, library) = library();
+        let row = library.row(1).unwrap();
+        let entry = &library.manifest.rows[1];
+        let path = library.root.join(PACK_NAME);
+        let original = fs::read(&path).unwrap();
+        row.verified_identity().unwrap();
+        for offset in [entry.offset, entry.offset + entry.fdmol_len] {
+            let mut changed = original.clone();
+            changed[offset as usize] ^= 1;
+            fs::write(&path, changed).unwrap();
+            assert_eq!(row.verified_identity().unwrap_err(), "row 1: hash mismatch");
+            assert_eq!(row.load().err().unwrap(), "row 1: hash mismatch");
+            fs::write(&path, &original[..offset as usize + 1]).unwrap();
+            assert!(row
+                .verified_identity()
+                .unwrap_err()
+                .starts_with("row 1: pack read:"));
+            assert!(row
+                .load_with_pdbqt()
+                .err()
+                .unwrap()
+                .starts_with("row 1: pack read:"));
+            library.row(0).unwrap().verified_identity().unwrap();
+        }
     }
 }
