@@ -8170,7 +8170,7 @@ impl PreparedDock {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
-            search,
+            mut search,
             cooperative,
             failed_energy_only_evaluations,
             search_ms,
@@ -8471,12 +8471,24 @@ impl PreparedDock {
                     &mut spend.profile,
                     |p| &mut p.grid_pose_records,
                     || {
-                        build_grid_pose_records(
-                            &search.candidates,
-                            torsion_acc,
-                            rotor_weight,
-                            &self.search_cfg.rmsd_metric,
-                        )
+                        let metric = &self.search_cfg.rmsd_metric;
+                        // Refinement, empirical ranking and DOF output can still
+                        // need the original candidates after record construction.
+                        if need_candidate_poses || cfg.opt_ins.pose_ranking.is_empirical() {
+                            build_grid_pose_records(
+                                &search.candidates,
+                                torsion_acc,
+                                rotor_weight,
+                                metric,
+                            )
+                        } else {
+                            build_grid_pose_records_owned(
+                                std::mem::take(&mut search.candidates),
+                                torsion_acc,
+                                rotor_weight,
+                                metric,
+                            )
+                        }
                     },
                 )?;
                 let candidate_poses = if need_candidate_poses {
@@ -9425,45 +9437,92 @@ fn pose_geometry_summary(
     Some(summary)
 }
 
+fn build_grid_pose_records_with<I>(
+    mut candidates: I,
+    torsion_acc: TorsionAccounting,
+    rotor_weight: f64,
+    rmsd_metric: &RmsdMetric,
+    mut take_coords: impl FnMut(&mut I::Item) -> Vec<Vec3>,
+) -> Result<Vec<PoseOutputRecord>, (u8, String)>
+where
+    I: ExactSizeIterator,
+    I::Item: std::borrow::Borrow<CandidatePose>,
+{
+    let mut pose_records = Vec::with_capacity(candidates.len());
+    let Some(mut best) = candidates.next() else {
+        return Ok(pose_records);
+    };
+    let best_coords = take_coords(&mut best);
+    let best_ref: &CandidatePose = std::borrow::Borrow::borrow(&best);
+    let best_intra = best_ref.energy.intramolecular;
+    let mut push_record =
+        |idx: usize, cand: &CandidatePose, coords: Vec<Vec3>| -> Result<(), (u8, String)> {
+            let breakdown = cand.energy.breakdown(EvaluationMode::Grid);
+            let reported = report_score(
+                &breakdown,
+                ReportingMode::Docking {
+                    best_pose_intra_energy: best_intra,
+                },
+                torsion_acc,
+                rotor_weight,
+            )
+            .map_err(exec_err)?;
+            let rmsd_from_best = if idx == 0 {
+                0.0
+            } else {
+                compute_rmsd(&best_ref.heavy_coords, &cand.heavy_coords, rmsd_metric)
+                    .map_err(exec_err)?
+                    .rmsd_angstrom
+            };
+            pose_records.push(PoseOutputRecord {
+                rank: idx + 1,
+                candidate_id: cand.candidate_id as usize,
+                chain_id: cand.chain_id,
+                proposal_index: cand.proposal_index,
+                coords,
+                score: reported,
+                rmsd_from_best,
+                max_box_violation: cand.max_box_violation_angstrom,
+                feasible: cand.feasible,
+            });
+            Ok(())
+        };
+    push_record(0, best_ref, best_coords)?;
+    for (offset, mut cand) in candidates.enumerate() {
+        let coords = take_coords(&mut cand);
+        push_record(offset + 1, std::borrow::Borrow::borrow(&cand), coords)?;
+    }
+    Ok(pose_records)
+}
+
 fn build_grid_pose_records(
     candidates: &[CandidatePose],
     torsion_acc: TorsionAccounting,
     rotor_weight: f64,
     rmsd_metric: &RmsdMetric,
 ) -> Result<Vec<PoseOutputRecord>, (u8, String)> {
-    let best_intra = candidates[0].energy.intramolecular;
-    let mut pose_records = Vec::with_capacity(candidates.len());
-    for (idx, cand) in candidates.iter().enumerate() {
-        let breakdown = cand.energy.breakdown(EvaluationMode::Grid);
-        let reported = report_score(
-            &breakdown,
-            ReportingMode::Docking {
-                best_pose_intra_energy: best_intra,
-            },
-            torsion_acc,
-            rotor_weight,
-        )
-        .map_err(exec_err)?;
-        let rmsd_from_best = if idx == 0 {
-            0.0
-        } else {
-            compute_rmsd(&candidates[0].heavy_coords, &cand.heavy_coords, rmsd_metric)
-                .map_err(exec_err)?
-                .rmsd_angstrom
-        };
-        pose_records.push(PoseOutputRecord {
-            rank: idx + 1,
-            candidate_id: cand.candidate_id as usize,
-            chain_id: cand.chain_id,
-            proposal_index: cand.proposal_index,
-            coords: cand.atom_coords.clone(),
-            score: reported,
-            rmsd_from_best,
-            max_box_violation: cand.max_box_violation_angstrom,
-            feasible: cand.feasible,
-        });
-    }
-    Ok(pose_records)
+    build_grid_pose_records_with(
+        candidates.iter(),
+        torsion_acc,
+        rotor_weight,
+        rmsd_metric,
+        |cand| cand.atom_coords.clone(),
+    )
+}
+
+fn build_grid_pose_records_owned(
+    candidates: Vec<CandidatePose>,
+    torsion_acc: TorsionAccounting,
+    rotor_weight: f64,
+    rmsd_metric: &RmsdMetric,
+) -> Result<Vec<PoseOutputRecord>, (u8, String)> {
+    build_grid_pose_records_with(
+        candidates.into_iter(),
+        torsion_acc,
+        rotor_weight,
+        rmsd_metric,
+        |cand| std::mem::take(&mut cand.atom_coords),
+    )
 }
 
 impl DockGrid {

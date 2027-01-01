@@ -5131,3 +5131,126 @@ fn empirical_only_run_reports_empirical_columns_and_no_direct_refine_columns() {
         + num("write_ms");
     assert!((phases - num("total_ms")).abs() < 0.01);
 }
+
+#[test]
+fn build_grid_pose_records_owned_moves_coord_buffers_and_matches_borrowed() {
+    let make_candidate = |id: u64,
+                          chain_id: usize,
+                          proposal_index: usize,
+                          inter: f64,
+                          intra: f64,
+                          shift: f64,
+                          violation: f64,
+                          feasible: bool| {
+        let heavy_coords = vec![
+            Vec3::new(shift, 0.0, 0.0),
+            Vec3::new(shift + 1.5, 0.5, -0.25),
+        ];
+        let atom_coords = vec![
+            heavy_coords[0],
+            heavy_coords[1],
+            Vec3::new(shift - 0.5, -0.5, 0.5),
+        ];
+        CandidatePose {
+            candidate_id: id,
+            chain_id,
+            proposal_index,
+            pose: Pose::identity(0),
+            energy: PoseEnergy {
+                intermolecular: inter,
+                intramolecular: intra,
+                box_penalty: 0.0,
+                constraint_penalty: 0.0,
+                search_objective: inter + intra,
+            },
+            heavy_coords,
+            atom_coords,
+            local_termination: LocalTermination::GradientConverged,
+            local_truncated: false,
+            local_evaluations: 12,
+            local_iterations: 4,
+            max_box_violation_angstrom: violation,
+            feasible,
+        }
+    };
+
+    let owned_candidates = vec![
+        make_candidate(10, 0, 2, -7.5, 0.4, 0.0, 0.0, true),
+        make_candidate(11, 1, 5, -6.8, 0.9, 1.25, 0.05, true),
+        make_candidate(12, 2, 7, -5.9, 1.3, 2.5, 0.25, false),
+    ];
+    let borrowed_candidates = owned_candidates.clone();
+    let expected_ptrs: Vec<*const Vec3> = owned_candidates
+        .iter()
+        .map(|c| c.atom_coords.as_ptr())
+        .collect();
+    let expected_caps: Vec<usize> = owned_candidates
+        .iter()
+        .map(|c| c.atom_coords.capacity())
+        .collect();
+
+    let torsions = TorsionAccounting {
+        vina_effective_torsions: 3.0,
+        active_torsion_count: 3,
+        reported_torsdof: Some(3),
+    };
+    let rotor_weight = profile_for(ScoringProfileId::Vina).rotor_weight();
+    let metric = RmsdMetric::DirectAtomOrder;
+
+    let borrowed =
+        build_grid_pose_records(&borrowed_candidates, torsions, rotor_weight, &metric).unwrap();
+    let owned =
+        build_grid_pose_records_owned(owned_candidates, torsions, rotor_weight, &metric).unwrap();
+
+    assert_eq!(owned.len(), borrowed.len());
+    for (i, (lhs, rhs)) in owned.iter().zip(borrowed.iter()).enumerate() {
+        assert_eq!(
+            lhs.coords.as_ptr(),
+            expected_ptrs[i],
+            "candidate {i} atom_coords buffer was cloned instead of moved"
+        );
+        assert_eq!(lhs.coords.capacity(), expected_caps[i]);
+        assert_eq!(lhs.rank, rhs.rank);
+        assert_eq!(lhs.candidate_id, rhs.candidate_id);
+        assert_eq!(lhs.chain_id, rhs.chain_id);
+        assert_eq!(lhs.proposal_index, rhs.proposal_index);
+        assert_eq!(lhs.coords, rhs.coords);
+        assert_eq!(lhs.score, rhs.score);
+        assert_eq!(lhs.rmsd_from_best.to_bits(), rhs.rmsd_from_best.to_bits());
+        assert_eq!(
+            lhs.max_box_violation.to_bits(),
+            rhs.max_box_violation.to_bits()
+        );
+        assert_eq!(lhs.feasible, rhs.feasible);
+    }
+
+    // Empty inputs return empty records for both paths.
+    assert!(
+        build_grid_pose_records(&[], torsions, rotor_weight, &metric)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        build_grid_pose_records_owned(Vec::new(), torsions, rotor_weight, &metric)
+            .unwrap()
+            .is_empty()
+    );
+
+    // RMSD validation error parity (mismatched heavy_coords length).
+    let mut bad_candidates = borrowed_candidates.clone();
+    bad_candidates[1].heavy_coords.pop();
+    let borrowed_err =
+        build_grid_pose_records(&bad_candidates, torsions, rotor_weight, &metric).unwrap_err();
+    let owned_err =
+        build_grid_pose_records_owned(bad_candidates, torsions, rotor_weight, &metric).unwrap_err();
+    assert_eq!(owned_err, borrowed_err);
+
+    // Non-finite energy validation error parity.
+    let mut nan_candidates = borrowed_candidates;
+    nan_candidates[0].energy.intermolecular = f64::NAN;
+    let borrowed_nan_err =
+        build_grid_pose_records(&nan_candidates, torsions, rotor_weight, &metric).unwrap_err();
+    let owned_nan_err =
+        build_grid_pose_records_owned(nan_candidates, torsions, rotor_weight, &metric).unwrap_err();
+    assert_eq!(owned_nan_err, borrowed_nan_err);
+}

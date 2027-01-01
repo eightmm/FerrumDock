@@ -775,6 +775,18 @@ accounted for 66.31% of all evaluations below eight active torsions and
 does not show that any of that work can be skipped safely, or that other
 inputs cannot fail earlier or later in the evaluator.
 
+`move32-live1` (host `20269804` plus the coordinate ownership patch,
+stock PTX `d0a2dd3a…`) transfers each ordinary grid candidate's atom
+buffer into its output record instead of cloning it. It still scores and
+computes RMSD for every mode before storage filtering. Empirical, polish,
+DOF output and direct refinement keep their prior ownership paths. A
+unit test checks pointer and capacity retention as well as record and
+error equivalence. On one RTX PRO 6000 Blackwell Max-Q, the 32-task
+ordered control matched the stock `jg100` prefix by task ID, stored
+artifact bytes, pose metadata and effort (96 stored modes, 65,522,739
+evaluations, zero failed tasks). `move32-proof1` is a correctness check,
+not a timing result or a comparison of all nine requested modes.
+
 `invh2-live1` (host `883807d1`, RTX PRO 6000 Blackwell Max-Q) moved
 only the gradient scale reciprocal into the OPT00 evaluator's atom-loop
 preheader. All three coordinate divisions stayed rounded divisions. The
