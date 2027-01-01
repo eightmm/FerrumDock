@@ -151,6 +151,20 @@ class VerifyScaleWorkspace(unittest.TestCase):
                 report = run_cli(root, *args)
             self.assertEqual((report['plan_sha256'], report['records_sha256']), expected)
 
+    def test_dangling_warm_links_are_not_legacy_omissions(self):
+        for db in (False, True):
+            with self.subTest(db=db), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(root, include_warm=db)
+                path = root / 'warm'
+                if db:
+                    path /= 'results.parquet'
+                    path.unlink()
+                path.symlink_to(root / 'missing', target_is_directory=not db)
+                with self.assertRaisesRegex(ValueError, 'warm (batch manifest|Parquet file)'):
+                    run_cli(root, *args)
+                self.assertFalse((root / 'report.json').exists())
+
     def test_warm_result_digest_binds_batch_record_and_parquet(self):
         # None removes the field; 'same' leaves the fixture's matching value.
         for label, batch_value, record_value, db, error in (

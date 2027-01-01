@@ -139,7 +139,7 @@ def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_
     require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
     warm_dir = root / 'warm'
     warm_manifest = warm_dir / 'batch_manifest.json'
-    if not expect_staged_opt00_workspace and not warm_dir.exists():
+    if not expect_staged_opt00_workspace and not warm_dir.exists() and not warm_dir.is_symlink():
         # Legacy ordinary controls may archive only measured sizes without warm/.
         if record is not None:
             require(isinstance(record, dict), 'invalid verified record')
