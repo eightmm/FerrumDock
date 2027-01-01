@@ -1121,6 +1121,42 @@ inconclusive and not a throughput improvement; no bundle change. Hoisting
 shared-address conversion outside the pair loop increased sm_120 entry
 stack/spill stores/spill loads by 8/8/32 B versus `wide_base`; it was not run.
 
+`dyn256` kept `wide_base`'s original global buffers and scalar pitch but
+appended `16 * num_pairs` dynamic shared bytes only at Warp4, 1–64 atoms
+and 1–256 pairs. The private PTX checks the actual shared-byte count and
+falls back when missing; no change to the bundled image or CLI. Register,
+stack and spill metrics matched on sm_75/89/120. Across 1,536 synthetic
+case occurrences, CUPTI verified dispatch bytes, and the separate sentinel
+run observed zero global-stage writes in all 192 eligible B cases. Control
+and above-limit cases changed their expected scalar spans; all case
+signatures and effort matched. The first sentinel probe was rejected as
+not idle; the harness waited for the existing synchronous initialization
+before its retry. An invalid host opt-in failed and the 32-task A/B output
+matched. All screen directories were fresh; never resume across these
+private A/B settings with a shared binary identity.
+
+`dyn256-scale1` matched stored modes, output bytes and effort across 20,064
+rows (two short warm-ups and ten 1k pairs); every measured 1k run retained
+2,044,349,731 reported evaluations and 3,000 saved modes. 603/1,000 shapes
+were eligible. Marginal medians were 31.65/31.54 tasks/s; pooled rates
+32.71/30.80 tasks/s (30.57/32.46 amortized ms/task). Paired wall-throughput
+change was −3.57% [−10.85%, +1.07%], 4/10 faster. Eligible and fallback
+concurrent kernel intervals changed +2.02% and +5.24% respectively (not
+isolated event cost). The GPU was shared at ~82.5–84.1k MiB whole-device
+use and a separate CPU reference job ran throughout. This is not an
+isolated regression magnitude, but gives no reason to expand or adopt it.
+
+`nosync-exact1` removed only two warp fences in a private `wide_base`
+opt-in experiment: after the rigid transform (same-lane next consumer,
+retaining the cross-lane post-grid publication fence), and after the Hessian
+update (same-lane conditional reset; final copy fence retained). Only the
+dedicated entry and its evaluator changed. No architecture's register or
+spill counts increased; sm_120 disassembly had two fewer `WARPSYNC` sites.
+1,280 long-dimension boundary rows and separate edge checks matched. This
+is not a race-freedom proof or measured speed gain. Two fixed-count
+ordered-fold variants reduced per-round votes using a portable max shuffle
+but increased stack/spill metrics; neither was run.
+
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
 census used the exact checked fixture pair tables. Pull steps fell well
