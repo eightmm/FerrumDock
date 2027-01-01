@@ -68,8 +68,12 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   `mark139-probe-proof1` independently matched eight chains, 347 prefix
   events, 88 suffix marks and 3,112,542 calls per engine on one target.
   Both serialized outputs were unchanged. This does not compare substeps
-  between marks or change the CPU reference search. No upstream source or
-  binary is published.
+  between marks or change the CPU reference search. The offline
+  `strict_checkpoint_instrument.py` generator accepts the pinned local Vina
+  1.2.7 source and a SHA-pinned Rust source, creates only caller-named
+  observer files, and reproduced both pilot observer sources byte for byte.
+  It does not build or run either engine. No upstream source or binary is
+  published.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
