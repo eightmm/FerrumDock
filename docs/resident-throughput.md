@@ -1111,15 +1111,15 @@ two-device checks were excluded and prior atomic nondeterminism remains open.
 
 `typed-pair-live1` lowered only the dedicated OPT00 forward pair coordinate
 loads to shared vector loads when ≤64 atoms; larger inputs retained generic
-loads. All other PTX functions were unchanged. Registers, stack and spill
-loads were unchanged on sm_75/89/120; sm_120 spill stores increased by 4 B
-and disassembly contained two `LDS.128`. The four-fixture chain/effort
+loads. All other PTX functions were unchanged. Registers, stack and both
+spill metrics were unchanged on sm_75/89/120; sm_120 disassembly contained
+two `LDS.128`. The four-fixture chain/effort
 checks and 1,280 boundary rows matched. Paired kernel time was −1.46%
 [−3.55%, +7.72%], 6/10 faster, with marginal medians of 736.49/766.56 ms
 and 82,153–82,730 MiB of whole-device usage on a shared GPU. This is
 inconclusive and not a throughput improvement; no bundle change. Hoisting
 shared-address conversion outside the pair loop increased sm_120 entry
-stack/spill stores/spill loads by 8/12/32 B versus `wide_base`; it was not run.
+stack/spill stores/spill loads by 8/8/32 B versus `wide_base`; it was not run.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
