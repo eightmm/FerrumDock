@@ -89,8 +89,16 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   shortest-schedule case of the preselected subset (12 atoms, one active
   torsion): 110,880 proposals, 222,062 events, 3,227,945 evaluations per
   engine and maximum equivalent-pose delta 1.78e-15.
-  Both archived serialized outputs still matched. This did not compare
-  every individual local-search evaluation.
+  Both archived serialized outputs still matched. The full, preselected
+  14-target subset then matched all **5,855,877** outer events across 112
+  chains and 2,920,680 proposals (`dense139-subset-proof1`), with 161,938,489
+  search evaluations per engine and maximum equivalent-pose delta
+  3.5527e-15. The roster spanned atom-count quartiles crossed with active
+  torsion bands plus the two extrema (up to 66 atoms or 29 active torsions).
+  The replay checked serialized outputs, per-chain call counts, and the
+  engine work counters. Trial logs carry the incumbent energy, not the
+  new trial's post-solve energy; the Hunt/Save logs check solve endpoints.
+  This is not an audit of each local-search evaluation or a blind panel.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
