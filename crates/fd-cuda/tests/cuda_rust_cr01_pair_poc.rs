@@ -11,6 +11,54 @@ use std::path::{Path, PathBuf};
 
 const FD_PAIR_OK: u32 = 0;
 const FD_PAIR_SINGULAR: u32 = 1;
+const WARP_MC_CHUNK_POINTERS: usize = 26;
+const WARP_MC_CHUNK_TAIL: [&str; 6] = [".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"];
+
+fn verify_ptx_entry_signature(
+    ptx_text: &str,
+    entry: &str,
+    pointers: usize,
+    tail: &[&str],
+) -> Result<Vec<String>, String> {
+    let parameters = ptx_text
+        .split_once(&format!(".visible .entry {entry}("))
+        .and_then(|(_, body)| body.split_once(')'))
+        .ok_or_else(|| format!("{entry}: missing PTX parameter list"))?
+        .0;
+    let args: Vec<_> = parameters
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let expected_len = pointers + tail.len();
+    if args.len() != expected_len {
+        return Err(format!(
+            "{entry}: expected {expected_len} params, found {}",
+            args.len()
+        ));
+    }
+    let mut normalized = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+        let expected_kind = if index < pointers {
+            ".u64 .ptr"
+        } else {
+            tail[index - pointers]
+        };
+        let expected_prefix = format!(".param {expected_kind} ");
+        if !arg.starts_with(&expected_prefix) {
+            return Err(format!(
+                "{entry}: param {index} `{arg}` does not start with `{expected_prefix}`"
+            ));
+        }
+        let decl = arg
+            .trim_end_matches(',')
+            .rsplit_once(char::is_whitespace)
+            .map(|(ty, _)| ty.trim().to_string())
+            .ok_or_else(|| format!("{entry}: malformed param {index} `{arg}`"))?;
+        normalized.push(decl);
+    }
+    Ok(normalized)
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -68,6 +116,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_steric_mc_chunk_f32",
         "fd_vina_steric_exchange_f32",
         "fd_vina_mc_chunk_warp_f32",
+        "fd_vina_mc_chunk_warp_opt00_f32",
         "fd_vina_mc_chunk_ragged_f32",
         "fd_vina_population_solve_bfgs_thread_f32",
         "fd_population_csa_bank_update_f64",
@@ -173,8 +222,8 @@ fn rust_ptx_and_manifest_provenance() {
         // Warp alone adds the ordered pair stage and torsion plan pointers.
         (
             "fd_vina_mc_chunk_warp_f32",
-            26,
-            &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr", ".u64 .ptr"][..],
+            WARP_MC_CHUNK_POINTERS,
+            &WARP_MC_CHUNK_TAIL[..],
         ),
         (
             "fd_vina_steric_grid_pose_thread_f32",
@@ -259,30 +308,26 @@ fn rust_ptx_and_manifest_provenance() {
             &[".u32", ".u32", ".u32", ".u32"][..],
         ),
     ] {
-        let parameters = ptx_text
-            .split_once(&format!(".visible .entry {entry}("))
-            .and_then(|(_, body)| body.split_once(')'))
-            .expect("PTX parameter list")
-            .0;
-        let args: Vec<_> = parameters
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        assert_eq!(args.len(), pointers + scalars.len(), "{entry}");
-        assert!(
-            args[..pointers]
-                .iter()
-                .all(|arg| arg.starts_with(".param .u64 .ptr ")),
-            "{entry}"
-        );
-        for (arg, kind) in args[pointers..].iter().zip(scalars) {
-            assert!(
-                arg.starts_with(&format!(".param {kind} ")),
-                "{entry}: {arg}"
-            );
-        }
+        verify_ptx_entry_signature(&ptx_text, entry, pointers, scalars)
+            .unwrap_or_else(|err| panic!("{err}"));
     }
+    let ordinary_warp_sig = verify_ptx_entry_signature(
+        &ptx_text,
+        "fd_vina_mc_chunk_warp_f32",
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .expect("ordinary Warp4 PTX signature");
+    let opt00_warp_sig = verify_ptx_entry_signature(
+        &ptx_text,
+        "fd_vina_mc_chunk_warp_opt00_f32",
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .expect("OPT00 normal Warp4 PTX signature");
+    assert_eq!(ordinary_warp_sig.len(), 32);
+    assert_eq!(opt00_warp_sig.len(), 32);
+    assert_eq!(opt00_warp_sig, ordinary_warp_sig);
     assert!(ptx_text.contains("sqrt.rn.f32"));
     assert!(ptx_text.contains("ex2.approx.f32"));
 
@@ -352,6 +397,83 @@ fn rust_ptx_and_manifest_provenance() {
     ] {
         assert!(abi_rs.contains(&format!("pub const {name}: u32 = {value};")));
     }
+}
+
+#[test]
+fn warp_opt00_signature_check_rejects_mutated_tail_type_and_count() {
+    let ptx_text = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
+        .expect("read Rust PTX");
+    let entry = "fd_vina_mc_chunk_warp_opt00_f32";
+    let header_start = ptx_text
+        .find(&format!(".visible .entry {entry}("))
+        .expect("OPT00 Warp4 entry");
+    let header_end = header_start
+        + ptx_text[header_start..]
+            .find(')')
+            .expect("OPT00 Warp4 parameter close")
+        + 1;
+    let header = &ptx_text[header_start..header_end];
+
+    assert!(
+        verify_ptx_entry_signature(header, entry, WARP_MC_CHUNK_POINTERS, &WARP_MC_CHUNK_TAIL)
+            .is_ok()
+    );
+
+    let mutated_ptr_tail = header.replacen(
+        ".param .u64 .ptr .align 1 fd_vina_mc_chunk_warp_opt00_f32_param_31",
+        ".param .u32 fd_vina_mc_chunk_warp_opt00_f32_param_31",
+        1,
+    );
+    assert_ne!(mutated_ptr_tail, header);
+    assert!(verify_ptx_entry_signature(
+        &mutated_ptr_tail,
+        entry,
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .is_err());
+
+    let mutated_scalar_tail = header.replacen(
+        ".param .u32 fd_vina_mc_chunk_warp_opt00_f32_param_26,",
+        ".param .u64 fd_vina_mc_chunk_warp_opt00_f32_param_26,",
+        1,
+    );
+    assert_ne!(mutated_scalar_tail, header);
+    assert!(verify_ptx_entry_signature(
+        &mutated_scalar_tail,
+        entry,
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .is_err());
+
+    let mutated_short = header.replacen(
+        ",\n\t.param .u64 .ptr .align 1 fd_vina_mc_chunk_warp_opt00_f32_param_31",
+        "",
+        1,
+    );
+    assert_ne!(mutated_short, header);
+    assert!(verify_ptx_entry_signature(
+        &mutated_short,
+        entry,
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .is_err());
+
+    let mutated_extra = header.replacen(
+        "fd_vina_mc_chunk_warp_opt00_f32_param_31\n)",
+        "fd_vina_mc_chunk_warp_opt00_f32_param_31,\n\t.param .u32 fd_vina_mc_chunk_warp_opt00_f32_param_32\n)",
+        1,
+    );
+    assert_ne!(mutated_extra, header);
+    assert!(verify_ptx_entry_signature(
+        &mutated_extra,
+        entry,
+        WARP_MC_CHUNK_POINTERS,
+        &WARP_MC_CHUNK_TAIL,
+    )
+    .is_err());
 }
 
 #[test]
