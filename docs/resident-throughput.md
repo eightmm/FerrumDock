@@ -1002,7 +1002,15 @@ legacy reader on 1k top-three rows, then rejected four malformed Parquet
 payload/count controls. The mode count is an explicit helper opt-in; the
 archival scale CLI still expects top three. This is not a comparison of
 pre-clustering pools, independent docking accuracy, recovery under nine
-stored modes, or large-scale all-nine timing.
+stored modes, or large-scale all-nine timing. A subsequent
+`nine-recovery-live1` does qualify a scoped process restart on private
+`wide_base`: 768 tasks and 6,912 stored poses each in clean, SIGKILL/resume,
+and RLIMIT_FSIZE/EFBIG/resume runs, 1,570,290,558 reported evaluations each
+with identical logical output. SIGKILL preserved 220 committed rows and
+retried 26 open intents; EFBIG preserved zero and retried 32. Changing the
+storage cap to three rejected without changing the interrupted journal.
+The journal chain, prefix, final artifacts, and drain were checked.
+This is not a power-loss, physical ENOSPC or device OOM test.
 
 An output-only `summary_stash` probe kept 128 registers and reduced entry
 spill-store/load bytes on sm_120 (388/1,004 → 340/996 from `wide_base`)
@@ -1011,8 +1019,60 @@ but increased evaluator stores (4 → 20 bytes) and sm_75 entry spill-loads
 The isolated `curv_gate` changes when two side-effect-free norms run, only
 skipping them when curvature is already invalid. Static resources were
 unchanged from `joint_guard` on sm_75/89/120. Host predicate tests compared
-32,856 cases and rejected two intentional errors. Not device parity or
-performance evidence.
+32,856 cases and rejected two intentional errors. `curv-gate-live1` then
+matched edge and timed chain/pose states and effort on the device. Paired
+single-stream kernel time fell by 0.41% (9/10 pairs), below the pilot
+expansion threshold. No screen run or runtime change.
+`pairlook` (scalar next-tile pair-index load) and `pair64` (alignment-checked
+wide same-pair load) kept Blackwell resources flat but increased spill
+cost on sm_75 and sm_89, so neither ran on the GPU. The first `pair64` form
+also hit a cuda-oxide MIR field-address lowering error; its revised form
+compiled. Static comparison, not measured speed.
+
+`carveout-live1` used the same private host executable and `wide_base` PTX,
+changing only the dedicated OPT00 driver's preferred shared-memory hint in
+fresh processes. Invalid input was rejected; valid arms matched all 16,128
+stored task signatures and effort (32-task pilots plus 16 × 1k). The median
+unset result was 50.56 tasks/s. Paired changes were **−55.85%** for 0%
+(22.67/s, 0/4 faster), **+0.12%** for 50% (51.41/s, 2/4), and **−5.36%**
+for 100% (48.36/s, 0/4). The same GPU accepted the hints. This does not
+measure its actual cache partition or residency, and shared-device load
+was not isolated. A separate no-launch driver occupancy query reported
+1 versus 4 possible blocks/SM at 49 and 64 atoms for the 0% versus unset
+hint; 25% offered 3 and 2 respectively, while 50/75/100% offered 4.
+These are capacity estimates, not achieved occupancy. No production
+override or default change.
+Separating the OPT00 BFGS body into an out-of-line function also failed the
+combined resource gate: on sm_120 the entry report went from 448 to 520 B
+of stack; the entry's smaller spill figures omit the newly outlined body
+and the increased evaluator spills. No GPU run.
+
+`candidate-phase-live1` (private profiling only, stock PTX) matched all
+1k stored rows and reported work. Owner-side candidate timing was 4.154 s
+within 20.70 s wall: 3.208 s chunk ingress, including geometry and feasibility,
+0.891 s archive pruning, and 0.055 s terminal selection. The stage sums agree,
+but these CPU intervals overlap device execution and are not an estimate of
+recoverable wall time. Prioritize ingress before tuning final selection.
+
+`batch-d2h-live1`: same private `wide_base` binary and PTX, usual pinned
+copies versus one `cuMemcpyBatchAsync_v2` submission per eligible snapshot.
+The CUDA 13.2 header ABI and mocked lease/error tests passed, and the
+runtime logged an actual batch submission. Invalid opt-in was rejected.
+Twenty 1k runs plus two 32-task warmups matched stored output and effort.
+Median throughput went 51.15 → 51.48 tasks/s, paired +0.52% (7/10 faster);
+the recorded snapshot event interval did not decrease (+0.60% paired median).
+This interval includes scheduling, not just copy service. The first offline
+reporter used a stale four-arm roster; a corrected replay verified the frozen
+runs. No 10k expansion, product dependency on CUDA 13, or default change.
+
+The private GNU/Linux x86_64 `quat-valid-live1` probe fast-accepted only a
+strict squared-norm interior, retaining the existing `hypot` chain on all
+other inputs and leaving the unit-norm tolerance unchanged. The standalone
+validation test was 35.17 → 1.41 ns on normalized inputs; 20,064 live task
+rows matched. Chunk ingress time fell −8.11% paired, but throughput was
+50.95 → 51.15 tasks/s, paired +0.63% [0.18, 1.57] (9/10 faster), with
+owner snapshot wait +3.53%. The scalar timing is not coordinate or docking
+speed; the CPU interval overlaps execution. No default change.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
