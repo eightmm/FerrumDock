@@ -94,6 +94,68 @@ class NoticesTest(unittest.TestCase):
         self.assertTrue(pins)
         self.assertEqual(set(pins), {(CUDA_RUST_COMMIT, CUDA_RUST_COMMIT)})
 
+    def test_device_notice_receipt_links_manifest_and_full_lock(self):
+        members, _ = third_party(self.root, TARGET, self.metadata)
+        lock = members['device/fd-cuda-kernels/Cargo.lock'][0]
+        receipt = json.loads(members['third-party-licenses.json'][0])['device']
+        manifest = json.loads(self.manifest.read_bytes())
+        self.assertEqual(receipt['cargo_lock_sha256'], hashlib.sha256(lock).hexdigest())
+        self.assertEqual(receipt['cuda_rust_commit'], manifest['cuda_rust_commit'])
+        self.assertEqual(receipt['rustup_toolchain'], manifest['rustup_toolchain'])
+        self.assertEqual(receipt['libdevice_sha256'], manifest['libdevice_sha256'])
+        self.assertEqual({p['version'] for p in receipt['packages'] if p['name'] == 'syn'},
+                         {'2.0.119', '3.0.10'})
+
+    def test_device_lock_hash_and_git_pin_must_both_match(self):
+        lock = self.root / 'device/fd-cuda-kernels/Cargo.lock'
+        original = lock.read_bytes()
+        lock.write_bytes(original + b'\n')
+        with self.assertRaisesRegex(ValueError, 'device lockfile differs from the PTX manifest'):
+            third_party(self.root, TARGET, self.metadata)
+        revised = original.replace(('#' + CUDA_RUST_COMMIT).encode(), b'#' + b'0'*40, 1)
+        lock.write_bytes(revised)
+        manifest = json.loads(self.manifest.read_bytes())
+        manifest['source_files']['Cargo.lock'] = hashlib.sha256(revised).hexdigest()
+        self.manifest.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'cuda-rust lockfile revision differs'):
+            third_party(self.root, TARGET, self.metadata)
+
+    def test_device_archive_receipt_rejects_self_consistent_tar_rewrites(self):
+        sys.path.insert(0, str(ROOT / 'tools'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'tools'))
+        from smoke_linux_archive import verify_device_notices
+
+        members, _ = third_party(self.root, TARGET, self.metadata)
+        lock_name = 'device/fd-cuda-kernels/Cargo.lock'
+        notices_name = 'third-party-licenses.json'
+        lock = members[lock_name][0]
+        notices = members[notices_name][0]
+        manifest = json.loads(self.manifest.read_bytes())
+        change = json.loads(notices)
+        change['device']['libdevice_sha256'] = '0' * 64
+        for texts, error in (
+            ({notices_name: notices, lock_name: lock}, None),
+            ({notices_name: b'{}'}, None),  # Backward-compatible legacy archive.
+            ({notices_name: notices}, 'missing device notice receipt or device Cargo.lock'),
+            ({notices_name: b'{}', lock_name: lock}, 'missing device notice receipt or device Cargo.lock'),
+            ({notices_name: json.dumps(change).encode(), lock_name: lock}, 'device notice receipt differs'),
+            ({notices_name: notices, lock_name: lock + b'\n'}, 'device lockfile differs'),
+        ):
+            with self.subTest(error=error, members=list(texts)):
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode='w') as tar:
+                    for name, text in texts.items():
+                        info = tarfile.TarInfo(name)
+                        info.size = len(text)
+                        tar.addfile(info, io.BytesIO(text))
+                data.seek(0)
+                with tarfile.open(fileobj=data, mode='r') as tar:
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            verify_device_notices(tar, texts.keys(), manifest)
+                    else:
+                        verify_device_notices(tar, texts.keys(), manifest)
+
     def test_archive_smoke_requires_cuda_rust_license(self):
         sys.path.insert(0, str(ROOT / "tools"))
         self.addCleanup(sys.path.remove, str(ROOT / "tools"))

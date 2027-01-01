@@ -49,6 +49,14 @@ device lockfile checksum. File SHA-256 digests:
 - `LICENSE-MIT`: `9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2`
 - `LICENSE-ZLIB`: `84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151`
 
+New internal Linux archives include the isolated `device/fd-cuda-kernels/Cargo.lock`
+verbatim. The `device` inventory in `third-party-licenses.json` lists the exact
+external package pins and ties the lock digest, cuda-rust revision,
+libdevice digest and device Rust toolchain to the bundled PTX manifest.
+Archive smoke checks the two members together when either is present. This
+records locked build inputs, not actual linked components or redistribution
+rights. Packaging and archive smoke use Python 3.11 or newer (`tomllib`).
+
 Open (FD-013): review which further copyright and notice texts from the pinned
 cuda-rust checkout, including cuda-oxide and the crates used for the bundled
 PTX, apply, and the licenses and notices of the isolated device lockfile

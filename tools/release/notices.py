@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import tomllib
 
 ROTAMER_COMMIT = "7b0c33dd2885380f44c49ede639d84d5e87abad9"
 ROTAMER_DATA = Path(f"crates/fd-chem/data/rotamers/richardson-top8000-{ROTAMER_COMMIT[:8]}")
@@ -15,6 +16,10 @@ ROTAMER_SUMS_SHA256 = "c28ca14ed8656a574e9c4d98a64df7a61ce8ff99e88a39a218840f047
 CUDA_RUST_COMMIT = "32b93c104dc6e6445a9884f8e16f4862f2da951f"
 CUDA_RUST_LICENSE = Path("tools/release/licenses/cuda-rust/LICENSE")
 CUDA_RUST_LICENSE_SHA256 = "dc94465a4d540f776490e4b7a73d717d09fffbb1d5a7a6eaab47a0ca6f6624ab"
+DEVICE_LOCK = "device/fd-cuda-kernels/Cargo.lock"
+CUDA_RUST_PACKAGES = {"cuda-device", "cuda-macros", "cuda-repr", "oxide-tile-export",
+                      "reserved-oxide-symbols"}
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 # Verbatim license files of the crate archive pinned by the isolated device lockfile.
 BYTEMUCK_VERSION = "1.25.2"
@@ -57,8 +62,7 @@ def include_rotamer_notices(root, members):
         members[(ROTAMER_DATA / name).as_posix()] = (data, 0o644)
 
 
-def include_cuda_rust_license(root, members):
-    manifest = json.loads((root / "kernels/rust-ptx/manifest.json").read_bytes())
+def include_cuda_rust_license(root, members, manifest):
     if manifest["cuda_rust_commit"] != CUDA_RUST_COMMIT:
         raise ValueError("PTX manifest cuda-rust revision differs from the pinned license revision")
     data = (root / CUDA_RUST_LICENSE).read_bytes()
@@ -67,14 +71,58 @@ def include_cuda_rust_license(root, members):
     members["licenses/cuda-rust/LICENSE"] = (data, 0o644)
 
 
-def include_bytemuck_licenses(root, members):
-    lock = (root / "device/fd-cuda-kernels/Cargo.lock").read_text(encoding="utf-8")
-    pins = [block.strip().splitlines()[:4] for block in lock.split("[[package]]")
-            if 'name = "bytemuck"' in block.splitlines()]
-    if pins != [['name = "bytemuck"', f'version = "{BYTEMUCK_VERSION}"',
-                 'source = "registry+https://github.com/rust-lang/crates.io-index"',
-                 f'checksum = "{BYTEMUCK_CHECKSUM}"']]:
+def device_notice_receipt(manifest, lock):
+    """Inventory locked inputs, not a list of symbols linked into the PTX."""
+    parsed = tomllib.loads(lock.decode("utf-8"))
+    packages = parsed.get("package")
+    if (parsed.get("version") != 4 or not isinstance(packages, list) or
+            not all(isinstance(p, dict) for p in packages)):
+        raise ValueError("unsupported device Cargo.lock inventory")
+    expected = {"name": "bytemuck", "version": BYTEMUCK_VERSION,
+                "source": REGISTRY, "checksum": BYTEMUCK_CHECKSUM}
+    pins = [p for p in packages if p.get("name") == "bytemuck"]
+    if len(pins) != 1 or any(pins[0].get(k) != v for k, v in expected.items()):
         raise ValueError("device lockfile bytemuck differs from the pinned license crate")
+    lock_sha = hashlib.sha256(lock).hexdigest()
+    if manifest.get("source_files", {}).get("Cargo.lock") != lock_sha:
+        raise ValueError("device lockfile differs from the PTX manifest")
+    commit = manifest.get("cuda_rust_commit")
+    cuda_source = f"git+https://github.com/NVIDIA/cuda-rust.git?rev={commit}#{commit}"
+    rust_rows = [p for p in packages if p.get("name") in CUDA_RUST_PACKAGES]
+    if (commit != CUDA_RUST_COMMIT or len(rust_rows) != len(CUDA_RUST_PACKAGES) or
+            {p["name"] for p in rust_rows} != CUDA_RUST_PACKAGES or
+            any(p.get("source") != cuda_source for p in rust_rows)):
+        raise ValueError("cuda-rust lockfile revision differs from the pinned notice revision")
+
+    rows = []
+    for p in packages:
+        name, version, source, checksum = (p.get(k) for k in ("name", "version", "source", "checksum"))
+        if name == "fd-cuda-kernels" and source is None:
+            continue
+        if (not isinstance(name, str) or not isinstance(version, str) or
+                not ((source == cuda_source and name in CUDA_RUST_PACKAGES and checksum is None) or
+                     (source == REGISTRY and isinstance(checksum, str) and
+                      re.fullmatch(r"[0-9a-f]{64}", checksum)))):
+            raise ValueError("unverified source in device Cargo.lock inventory")
+        rows.append(dict(name=name, version=version, source=source, checksum=checksum))
+    if len({(r['name'], r['version'], r['source']) for r in rows}) != len(rows):
+        raise ValueError("duplicate package in device Cargo.lock inventory")
+    for key in ("ptx_sha256", "libdevice_sha256"):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError(f"invalid PTX manifest {key}")
+    channel = manifest.get("rustup_toolchain")
+    version = manifest.get("rustc_version")
+    if (not isinstance(channel, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", channel) or
+            not isinstance(version, str) or not version.startswith(f"rustc {channel} (")):
+        raise ValueError("inconsistent PTX manifest device Rust toolchain")
+    return dict(cargo_lock_sha256=lock_sha, cuda_rust_commit=commit,
+                ptx_sha256=manifest["ptx_sha256"], libdevice_sha256=manifest["libdevice_sha256"],
+                rustup_toolchain=channel, rustc_version=version,
+                packages=sorted(rows, key=lambda p: (p["name"], p["version"], p["source"])))
+
+
+def include_bytemuck_licenses(root, members):
     for name, digest in BYTEMUCK_LICENSE_SHA256.items():
         data = (root / BYTEMUCK_LICENSE_DIR / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
@@ -86,7 +134,11 @@ def third_party(root, target, metadata):
     members = {name: ((root / name).read_bytes(), 0o644)
                for name in ("LICENSE", "THIRD_PARTY_NOTICES")}
     include_rotamer_notices(root, members)
-    include_cuda_rust_license(root, members)
+    manifest = json.loads((root / "kernels/rust-ptx/manifest.json").read_bytes())
+    include_cuda_rust_license(root, members, manifest)
+    lock = (root / DEVICE_LOCK).read_bytes()
+    device = device_notice_receipt(manifest, lock)
+    members[DEVICE_LOCK] = (lock, 0o644)
     include_bytemuck_licenses(root, members)
     rows = []
     blockers = [
@@ -131,6 +183,7 @@ def third_party(root, target, metadata):
             relative = path.resolve().relative_to(directory.resolve()).as_posix()
             members[f"licenses/{label}/{relative}"] = (path.read_bytes(), 0o644)
     members["third-party-licenses.json"] = (
-        json_bytes({"target": target, "packages": rows, "fd013_review_blockers": blockers}), 0o644
+        json_bytes({"target": target, "packages": rows, "device": device,
+                    "fd013_review_blockers": blockers}), 0o644
     )
     return members, blockers

@@ -585,9 +585,12 @@ at fixed wall time and time at matched pose quality against pinned baselines.
   source; it does not settle the separate review of NVIDIA libdevice routines
   linked into the PTX or Rust toolchain components (device core and host std).
   Both are recorded as open packaging blockers. Archive smoke checks the
-  pinned cuda-rust root LICENSE, rejecting changed text even when an archive's
-  own checksums are regenerated. This is not publisher authentication or
-  notice clearance. [Third-party notices](third-party-notices.md)
+  pinned cuda-rust root LICENSE and the three bytemuck texts, rejecting changed
+  text even when an archive's own checksums are regenerated. New archives
+  carry the isolated device Cargo.lock and tie its crate inventory, upstream
+  pin, libdevice digest and device Rust version to the PTX manifest. The
+  inventory is not a list of linked runtime code. This is not publisher
+  authentication or notice clearance. [Third-party notices](third-party-notices.md)
 - **Embedded rotamer data.** The Richardson Lab Top8000 tables retain
   CC BY 4.0 and are excluded from FerrumDock's Apache-2.0 grant. Carry the
   attribution, upstream license, upstream README and input checksums in
@@ -595,12 +598,13 @@ at fixed wall time and time at matched pose quality against pinned baselines.
 - **Artwork.** Open: `docs/assets/ferrumdock-banner.jpg` has unrecorded
   authorship and license (audit 2026-12-10). Confirm them before including it
   in a public source distribution. [Asset provenance](assets/PROVENANCE.md)
-- **Audit 2026-12-10.** Linux x86-64 Cargo metadata still resolves 53 external
-  crates, none copyleft (`tiny-keccak` is CC0-1.0). The bundled PTX SHA-256
-  matches `kernels/rust-ptx/manifest.json`, and `benchmarks/tests/test_release_notices.py`
-  checks it with the notice texts. Open FD-013 gates: cuda-rust/cuda-oxide
-  upstream notice texts, banner rights, clean-machine rehearsal on a second
-  host, and reproducibility CI evidence. This audit did not run any of them.
+- **Dependency inventory.** The 2026-12-22 audit recorded 60 external host
+  crates in Linux x86-64 Cargo metadata (`tiny-keccak` is CC0-1.0); this count
+  excludes the device lock. The bundled PTX digest and notice texts have
+  separate checks. Open FD-013 gates include per-file cuda-rust/cuda-oxide
+  notices, the isolated device-lock packages, libdevice and Rust toolchain
+  notices, banner rights, a clean-machine rehearsal on a second host, and
+  reproducibility CI evidence.
 - **Upstream source provenance:**
   - AutoDock Vina (`bb64e5e26b520569a86360d69248069b5e665b3f`): PDBQT field offsets, XS radii, pair-potential equations, and rotational reporting weight `0.05846` are independently implemented from documented equations and checked against pinned reference values; no upstream docking engine code was copied.
   - GNINA (`0002d8b59bbc62aa1d1ff165cacc79e76b0d4452`) & Uni-Dock (`ebde3b4a22c8b2c7b26e523cc15109aab815be21`): comparator anchors only.

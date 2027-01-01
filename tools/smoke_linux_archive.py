@@ -14,8 +14,8 @@ import uuid
 
 from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
 from release.notices import (BYTEMUCK_LICENSE_SHA256, BYTEMUCK_VERSION,
-                             CUDA_RUST_LICENSE_SHA256, ROTAMER_DATA,
-                             ROTAMER_SUMS_SHA256)
+                             CUDA_RUST_LICENSE_SHA256, DEVICE_LOCK, ROTAMER_DATA,
+                             ROTAMER_SUMS_SHA256, device_notice_receipt)
 
 
 def _sha256_hex(value, label):
@@ -57,6 +57,20 @@ def verify_kernel_consistency(manifest, kernel_manifest_bytes):
         )
     if hashlib.sha256("".join(source_lines).encode("utf-8")).hexdigest() != source_sha:
         raise ValueError("kernel-manifest.json source_files differ from source_sha256")
+    return kernel_manifest
+
+
+def verify_device_notices(src, names, kernel_manifest):
+    notices = json.load(src.extractfile("third-party-licenses.json"))
+    if not isinstance(notices, dict):
+        raise ValueError("third-party-licenses.json must be a JSON object")
+    if "device" not in notices and DEVICE_LOCK not in names:
+        return  # Legacy archive; cannot infer the device notice inventory.
+    if DEVICE_LOCK not in names or "device" not in notices:
+        raise ValueError("missing device notice receipt or device Cargo.lock")
+    receipt = device_notice_receipt(kernel_manifest, src.extractfile(DEVICE_LOCK).read())
+    if notices["device"] != receipt:
+        raise ValueError("device notice receipt differs from bundled lock and PTX manifest")
 
 
 def prepare(archive, root):
@@ -101,8 +115,9 @@ def prepare(archive, root):
         if sorted(checksums) != sorted(expected):
             raise ValueError("archive members differ from SHA256SUMS")
         manifest = json.load(src.extractfile("provenance.json"))
-        verify_kernel_consistency(manifest, src.extractfile("kernel-manifest.json").read())
-        # The versioned package records the lock digest but omits the lockfile.
+        kernel_manifest = verify_kernel_consistency(manifest, src.extractfile("kernel-manifest.json").read())
+        verify_device_notices(src, names, kernel_manifest)
+        # The versioned package records the host lock digest but omits the host lockfile.
         schema = manifest.get("schema")
         if schema not in ("fd-linux-internal-stage-v1", "fd-linux-package-v1"):
             raise ValueError("unsupported provenance.json schema")
