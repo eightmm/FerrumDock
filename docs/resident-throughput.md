@@ -381,6 +381,18 @@ journal-prefix, attempt/credit and result audit. The first cross-check
 selected the CPU baseline and failed; the corrected replay used the same
 raw GPU runs. No physical OOM, ENOSPC or power-loss claim.
 
+`db-elide-soak1` then repeated the fixed ordered 100k × 24-proposal lane
+with the journal elision and the same bundled PTX. All 100,000 per-ID
+logical signatures matched the earlier 24-proposal soak, with 300,000 poses
+and 318,736,783,048 evaluations per build. GNU time peak RSS was
+620.46 → 530.48 MiB (−14.50%), and last-decile median RSS was
+514.61 → 428.77 MiB. The candidate was slower in this single nonalternating
+pair: 3,804.488 → 4,304.549 s, **26.285 → 23.231 tasks/s** (−11.62%).
+Device and CPU were shared, and summed overlapping kernel event time
+also increased 4.81% despite byte-identical PTX. The RSS reduction was
+observed; runtime causality and a speed non-regression are not established.
+Neither case is part of the 15-proposal throughput gate.
+
 `grid-idle-live2` injected an allocation code 2 before the third regular
 receptor-grid allocation. The exact retry kept the held load reservation,
 released one unrequested private idle grid, and later loaded it again
