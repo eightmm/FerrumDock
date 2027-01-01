@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import subprocess
 
+from verify_scale import STAGED_FLAG, check_oom_counters, check_warm_batch
+
 from scale_wave import (OVERRIDES, check_switches, check_override_receipt, execution_flags, journal_check, require, sha, signature,
                         summarize, verify_readback)
 
@@ -25,6 +27,8 @@ def inspect(root, reader, size, overlap, *, override=None, width_series=False):
     ids = {t['task_id'] for t in tasks}
     require(len(ids) == size == rec['count'], 'wrong task count')
     batch = json.loads((dest/'batch_manifest.json').read_text())
+    check_warm_batch(root, STAGED_FLAG in expected, record=records[0])
+    check_oom_counters(batch, record=rec)
     cfg = batch['configuration']
     check_switches(batch, expected)
     if override:

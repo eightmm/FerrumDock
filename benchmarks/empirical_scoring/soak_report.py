@@ -9,6 +9,7 @@ from statistics import median
 import subprocess
 
 from recovery_wave import by_task
+from verify_scale import check_oom_counters, check_warm_batch
 from overlap_pairs import telemetry, validate_receipt
 from scale_wave import execution_flags, journal_check, require, sha, soak_steps, summarize
 
@@ -77,6 +78,8 @@ def audit(root, proof):
     require(sha(manifest) == identity['roster'], 'input drift')
     tasks = json.loads(manifest.read_text())['tasks']
     batch = json.loads((directory/'batch_manifest.json').read_text())
+    check_warm_batch(root, False, record=records[0])
+    check_oom_counters(batch, record=rec)
     require(len(tasks) == size and summarize(batch, tasks) == rec['groups'] and
             batch['result_db_sha256'] == rec['result_sha256'] and batch['stage_timing_ms'] == rec['stages'] and
             batch['configuration'].get('verify_overlap_receptors') == 4 and

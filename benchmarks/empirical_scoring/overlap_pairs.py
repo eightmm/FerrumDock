@@ -40,6 +40,14 @@ def validate_receipt(root, size, identity, proof, *, staged=False):
             proof['records_sha256'] == sha(root/'verified.jsonl') and
             all(proof[k] == identity[k] for k in ('binary', 'ptx', 'library')), 'stale verifier receipt')
     report, = proof['reports']
+    # Historical reports predate explicit recovery opt-in. A present flag
+    # must be a literal false, and no reported recovery can qualify as fresh.
+    for source in (proof, report):
+        require(source.get('oom_recovery_allowed', False) is False,
+                'OOM recovery proof cannot qualify a fresh comparison')
+    for field in ('workspace_oom_splits', 'workspace_oom_exact_retries', 'grid_oom_exact_retries'):
+        count = report.get(field, 0)
+        require(type(count) is int and count == 0, f'nonzero or invalid OOM counter: {field}')
     require(report['roster'] == identity['roster'] and report['n'] == size and
             report['receptor_count'] == 4 and report['sha256'] == sha(root/str(size)/'results.parquet'),
             'wrong result receipt')

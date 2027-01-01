@@ -366,6 +366,15 @@ class WaveControls(unittest.TestCase):
             proof = dict(identity, source_verified=True, multi=True, reports=[record],
                          plan_sha256=digest(root/'plan.json'), records_sha256=digest(root/'verified.jsonl'))
             self.assertEqual(validate_receipt(root, 1000, identity, proof), record['effort'])
+            for invalid in (True, None, 0):
+                for evidence in (dict(proof, oom_recovery_allowed=invalid),
+                                 dict(proof, reports=[dict(record, oom_recovery_allowed=invalid)])):
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'OOM'):
+                        validate_receipt(root, 1000, identity, evidence)
+            for field in ('workspace_oom_splits', 'workspace_oom_exact_retries', 'grid_oom_exact_retries'):
+                for invalid in (1, False, '0', -1):
+                    with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, 'OOM'):
+                        validate_receipt(root, 1000, identity, dict(proof, reports=[dict(record, **{field: invalid})]))
             staged = dict(proof, expect_staged_opt00_workspace=True)
             self.assertEqual(validate_receipt(root, 1000, identity, staged, staged=True), record['effort'])
             for evidence, expected in [(proof, True), (staged, False),

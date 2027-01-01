@@ -130,6 +130,17 @@ again had higher SM clocks in all pairs. The matching rounded rate for
 (`wide_both`) reduced four-fixture kernel time 496.58 → 436.39 ms, paired
 −12.16% [−12.25, −11.93], 10/10 wins. Still short of 15%.
 
+`owner100-1` independently checked the finalized manifests and scheduler
+receipts of both radial orders and the first joint-guard pair (six 100k
+processes). Divide each owner's 390 live intervals into ten successive
+39-interval blocks; exclude the final partial drain from blocks only. The
+joint-guard candidate exceeded 50 tasks/s in all ten blocks, radial in
+10/10 AB and 6/10 BA, stock in none. Joint-guard live interval rates had
+nearest-rank p05/median/p95 51.41/53.82/56.08 tasks/s; wall rate 53.55/s.
+These are correlated completion intervals, not task latencies, independent
+replicates or a sustained qualification. The radial BA worker overlap
+remains included.
+
 `align1-live1` (`radalign` on top of `wide_both`, unchanged host allocation)
 reduced the same four-fixture kernel time from 496.79 to 435.92 ms, paired
 −12.24% [−12.40, −12.17], 10/10 wins. The control was stock, not `wide_both`;
@@ -1328,6 +1339,13 @@ exact retries mean zero for legacy and zero-omitting manifests. The split
 counter is required. Fresh runs cross-check the verified record's counters
 when present. A replay of 42 historical runs (51,000 tasks) passed the new
 gate; it does not demonstrate live memory pressure recovery.
+
+Fresh comparison and soak readers also reject recovery-enabled receipts
+(including an opt-in on just the measured report), irrespective of whether
+a retry was needed. Legacy absent policy flags are accepted; explicit flags
+must be boolean false. Reported workspace splits, workspace retries and grid
+retries must be integer zero. Recheck measured and available warm manifests
+against the verified records rather than relying on a Parquet digest alone.
 
 **CH97 provenance.** `verify_scale.py --source ... --expected-revision <full-sha>`
 requires the exact embedded Git revision and a boolean clean flag on every
