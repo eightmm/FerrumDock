@@ -215,6 +215,46 @@ class VerifyScaleWorkspace(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_scale.check_oom_counters(batch, allow_oom_recovery=True)
 
+    def test_rehashed_tsv_cannot_hide_invalid_modes(self):
+        for case in ('boolean_id', 'infinite_second', 'duplicate_header', 'extra_cell',
+                     'different_component', 'missing_component', 'different_feasible', 'valid_component'):
+            with self.subTest(case=case):
+                row = result_row(ORDERED)
+                manifest = json.loads(row['manifest_json'])
+                lines = row['scores_tsv'].splitlines()
+                if case == 'boolean_id':
+                    manifest['poses'][0]['chain_id'] = True
+                elif case == 'infinite_second':
+                    manifest['poses'][1]['reported_score'] = float('inf')
+                    lines[2] = lines[2].replace('-2', 'inf')
+                elif case == 'duplicate_header':
+                    lines[0] = 'rank\t' + lines[0]
+                    lines[1:] = ['99\t' + line for line in lines[1:]]
+                elif case == 'extra_cell':
+                    lines[1] += '\t99'
+                else:
+                    for pose in manifest['poses']:
+                        pose['intermolecular'] = -3.5
+                        pose['feasible'] = True
+                    lines[0] += '\tfeasible'
+                    lines[1:] = [line + '\ttrue' for line in lines[1:]]
+                    if case == 'different_feasible':
+                        manifest['poses'][1]['feasible'] = False
+                    if case != 'missing_component':
+                        lines[0] += '\tintermolecular'
+                        lines[1:] = [line + '\t-3.500000' for line in lines[1:]]
+                    if case == 'different_component':
+                        manifest['poses'][2]['intermolecular'] = -4.5
+                row['scores_tsv'] = '\n'.join(lines) + '\n'
+                data = row['scores_tsv'].encode()
+                manifest['artifacts'][2].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                row['manifest_json'] = json.dumps(manifest)
+                if case == 'valid_component':
+                    verify_scale.validate(row, dict(seed=7), 'binary', 'ptx')
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_scale.validate(row, dict(seed=7), 'binary', 'ptx')
+
     def test_row_mappings_and_scientific_checks(self):
         args = (dict(seed=7), 'binary', 'ptx', 15)
         verify_scale.validate(result_row(ORDERED), *args)

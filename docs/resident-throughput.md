@@ -1162,6 +1162,35 @@ The same payload checks passed within each smaller scale: 120 measured
 Together the three checks cover 150 DBs and 1,320,000 rows across 75
 pairs. Warmups and pilots are excluded.
 
+`binding150-1` and `journal150-1` linked each pair and arm to the timed
+command, intent, output directory, build and PTX, complete journal chain,
+finalized manifest and DB hash. Every journal header timestamp fell within
+its command window (0.129–1.774 s after start). The 150 windows were
+mutually disjoint; unrelated workloads were not excluded. All common
+IDs between the 1k, 10k and 100k rosters matched on effort, poses and
+artifact metadata. `session-seals1` also rechecked the 18 process logs
+and three reference logs against the original receipts and aggregates.
+
+`formats100-1` parsed the three stored poses for every task in the stock
+`dex100` 100k DB. Rank, IDs and score fields agreed at the respective
+output precision. Using the SDF index-to-PDBQT serial map, the maximum
+per-axis coordinate difference over 8,635,779 atom records was 0.0005 Å
+(four versus three decimals). All serial maps were identity here. This
+checks consistency, not chemical validity or independent rescoring.
+
+`verify_scale.validate` now rejects duplicate score headers, ragged
+rows, boolean pose IDs and nonfinite scores even below rank one. It
+compares the TSV and manifest energy components, RMSD, maximum box
+violation and feasibility where present. Legacy omissions are accepted
+only when absent on both sides. The regression recalculates the artifact
+digest so that the content check, not a stale checksum, catches the error.
+`modes150-1` replayed all 1,320,000 rows (3,960,000 stored modes) through
+the amended validator. `format-controls2` separately rejected 11 altered
+text records and accepted three controls, including serial relabeling
+paired with a changed map. The original negative-control driver stopped
+on a duplicate serial lookup (`KeyError` rather than `AssertionError`);
+the replay explicitly checked that error and case. No DB was rewritten.
+
 ### Fresh screens versus recovery evidence
 
 `verify_scale.py` rejects nonzero workspace split, workspace exact-retry

@@ -192,13 +192,30 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
         data = value.encode() if isinstance(value, str) else value
         require(len(data) == files[name]['bytes'] and hashlib.sha256(data).hexdigest() == files[name]['sha256'],
                 f'{key}: corrupt {name}')
-    scores = list(csv.DictReader(row['scores_tsv'].splitlines(), delimiter='\t'))
-    require(len(scores) == len(m['poses']) == 3 and len({p['candidate_id'] for p in m['poses']}) == 3,
-            f'{key}: rank count')
+    reader = csv.DictReader(row['scores_tsv'].splitlines(), delimiter='\t')
+    fields = reader.fieldnames or []
+    ids = ('rank', 'candidate_id', 'chain_id', 'proposal_index')
+    require(len(fields) == len(set(fields)) and {*ids, 'reported_score'} <= set(fields),
+            f'{key}: invalid score header')
+    scores = list(reader)
+    require(len(scores) == len(m['poses']) == 3, f'{key}: rank count')
     for i, (score, pose) in enumerate(zip(scores, m['poses'], strict=True), 1):
-        require(int(score['rank']) == pose['rank'] == i and
-                all(int(score[k]) == pose[k] for k in ('candidate_id', 'chain_id', 'proposal_index')) and
-                float(score['reported_score']) == pose['reported_score'], f'{key}: mismatched mode {i}')
+        require(None not in score and None not in score.values() and
+                all(type(pose.get(k)) is int and pose[k] >= 0 and score[k] == str(pose[k]) for k in ids)
+                and pose['rank'] == i, f'{key}: mismatched mode {i}')
+        if 'feasible' in pose or 'feasible' in score:
+            require(type(pose.get('feasible')) is bool and
+                    score.get('feasible') == str(pose['feasible']).lower(),
+                    f'{key}: mismatched mode {i} feasible')
+        # Older records may omit components. Never discard one side of a
+        # comparison or allow a matching pair of infinities to pass.
+        for k in ('reported_score', 'intermolecular', 'intramolecular', 'intramolecular_reference',
+                  'box_penalty', 'constraint_penalty', 'search_objective', 'rmsd_from_best',
+                  'max_box_violation'):
+            if k in score or k in pose:
+                require(k in score and type(pose.get(k)) in (int, float) and math.isfinite(pose[k])
+                        and float(score[k]) == pose[k], f'{key}: mismatched mode {i} {k}')
+    require(len({p['candidate_id'] for p in m['poses']}) == 3, f'{key}: duplicate candidate')
     require(abs(row['best_score'] - m['poses'][0]['reported_score']) <= 5.001e-7, f'{key}: rank one score')
     if phase_counts is not None:
         phase_counts.update(phases)
