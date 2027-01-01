@@ -17,7 +17,7 @@ from recovery_wave import by_task, private_receptors, validate_drain, validate_e
 from recover_scale import prefix
 from soak_report import matched_plans, memory, peak_rss, progress_counts
 from speed55 import check_clean_batches, signature
-from activity_report import reduce_activity
+from activity_report import ORDERED_MC_KERNEL, mc_launch_envelope, reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
 from verify_scale import check_build, check_inputs, check_oom_counters, verify_roster, digest, restart_record
 from verify_sdf_export import expected, audit
@@ -740,6 +740,28 @@ class WaveControls(unittest.TestCase):
                       [row(1, 6, 1), row(5, 7, 1)], activity + activity]:
             with self.assertRaises(ValueError):
                 reduce_activity(wrong)
+
+    def test_ordered_mc_cta_envelope_is_not_achieved_occupancy(self):
+        def row(start, end, stream, **kwargs):
+            return dict(dict(start=start, end=end, stream=stream, kind='kernel', device=0, context=1,
+                             name=ORDERED_MC_KERNEL, grid_x=256, block_x=128, registers=128), **kwargs)
+        activity = [row(10, 30, 1), row(15, 25, 2), row(18, 22, 3), row(35, 40, 2),
+                    row(1, 100, 1, name='grid_build'), row(1, 100, 1, kind='copy')]
+        report = mc_launch_envelope(reversed(activity), 752)
+        self.assertEqual(report['launches'], 4)
+        self.assertEqual(report['mc_span_ns'], 30)
+        self.assertEqual(report['below_capacity_envelope_ns'], 26)
+        self.assertEqual(report['time_by_overlapping_launches_ns'], {0: 5, 1: 15, 2: 6, 3: 4})
+        self.assertEqual(report['cta_upper_bound_ns'], 9920)
+        self.assertAlmostEqual(report['mean_cta_upper_bound_pct_of_capacity'], 100*9920/(30*752))
+        for bad in (row(32, 32, 2), row(32, 34, 2, context=2), row(32, 34, 2, block_x=64),
+                    row(32, 34, 2, grid_z=2), row(32, 34, 2, grid_x=0), row(21, 25, 1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mc_launch_envelope([*activity, bad], 752)
+        with self.assertRaises(ValueError):
+            mc_launch_envelope(activity, True)
+        with self.assertRaises(ValueError):
+            mc_launch_envelope(activity[-2:], 752)
 
     def test_two_sided_bootstrap(self):
         trials = [{'A': {'wall': 100}, 'B': {'wall': value}} for value in (90, 110)]

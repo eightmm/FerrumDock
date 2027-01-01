@@ -366,6 +366,21 @@ new device run.
 
 ## Recovery and isolated controls (2027-01-01)
 
+Live result-DB commits no longer retain a second copy of their raw JSON
+payload after validation. The on-disk event, sync boundary and replay
+payload are unchanged; reopened journals still retain the exact bytes.
+In `journal-live-memory3`, a CPU-only same-binary probe applied identical
+300,002 frames from a sealed 100k journal in ten crossover pairs (plus
+warmup). Retained raw bytes fell from 91,239,639 to zero; median GNU time
+peak RSS fell from 146.80 to 58.18 MiB in the isolated state loop. This is
+not measured screening RSS, restart RSS, or an end-to-end speedup.
+`db-elide-recovery1` exercised ordered CUDA clean/SIGKILL/EFBIG paths,
+768 tasks, 2,304 poses and 1,570,290,558 evaluations per arm. All logical
+outputs matched each other and the prior CUDA control, with an independent
+journal-prefix, attempt/credit and result audit. The first cross-check
+selected the CPU baseline and failed; the corrected replay used the same
+raw GPU runs. No physical OOM, ENOSPC or power-loss claim.
+
 `grid-idle-live2` injected an allocation code 2 before the third regular
 receptor-grid allocation. The exact retry kept the held load reservation,
 released one unrequested private idle grid, and later loaded it again
@@ -1241,6 +1256,42 @@ trios, median paired single-stream kernel time was **+0.42%**
 faster in any trio. This does not measure screen wall or justify larger
 runs. The earlier branch-guarded form failed the portable static gate
 and was not run. No bundle change.
+
+`pair-cutoff-live2` isolates deferring radius/flag loads until the existing
+cutoff test and then additionally skipping square root for finite squared
+radius ≥64 at exactly the default 8 Å cutoff. A CPU oracle checked
+2,082,030 branch classifications and caught a one-ULP threshold mutant.
+Both variants passed the sm_75/89/120 static resource and Blackwell
+snapshot/effort checks. Against private `wide_base`, their paired kernel
+times were −0.35% [−0.55%, −0.11%] (10/12) and +0.06%
+[−0.07%, +0.35%] (5/12); neither host timing interval excluded zero.
+These are single-stream probes, not end-to-end improvements. Do not
+expand or change the bundle. The first live invocation was refused by
+the reservation tool before CUDA because its visibility mask was empty.
+
+The 1k `trace40-envelope1` offline replay counts 3,000 ordered MC launch
+intervals in each of four archived runs. Given the prior same-device
+static ceiling of 752 simultaneous CTAs, the time-weighted *upper bound*
+inside the observed MC span is 97.01–97.92% of that ceiling, and the launch
+envelopes cannot cover it for 2.75–4.54% of the span. A live kernel interval
+can include pending or already-finished CTAs. These figures neither measure
+achieved occupancy nor bound the speedup from changing host refill. The
+`activity_report.py --mc-cta-capacity` option exposes this separately from
+the existing disjoint kernel/copy unions; they are not additive.
+
+`trace-anchor-depth8-live1` measured the same private `joint_guard`
+binary with and without an anchored CUPTI collector (1k ABBA, overlap 8,
+32 credits and reuse). All four verified 3,000 poses and 2,044,349,731
+search evaluations; each traced arm had 3,000 MC launches and clock
+anchor offset drift under 0.11 ms. The two traced MC spans had CTA
+upper bounds of 66.61% and 76.38% of static capacity. These include
+approximately 6.52 s and 3.63 s with no MC kernel, respectively, and do
+not explain why the gaps occurred. The traced arm median wall was 4.84%
+higher with two other compute contexts present before and after; this
+fails the 2% perturbation target, not a causal collector-cost estimate.
+Do not turn these shared-device traces into a host-vs-kernel tuning verdict.
+The first offline report passed a string to a path-only hash helper; the
+corrected report used the original device captures.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
