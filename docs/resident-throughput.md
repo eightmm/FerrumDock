@@ -310,7 +310,33 @@ local evaluation caps, 0/557,568 repeat comparisons differed per path.
 This includes failed starts (42,216 atomic, 43,884 ordered including first
 runs), with unavailable vector fields left absent. Not every cap was reached.
 
+`atomic-cycle1` and `atomic-large-live1` took per-evaluation digests of
+coordinates and atom gradients after the ordinary warp fold, with no
+instrumentation inside the pair loop. The off-tree host overlays used
+checked separate buffers, preserved the stock control and verified the
+live record count against final chain counters. Ordered controls matched
+stock; separate low-bit perturbations localized to the expected first
+fold. In the natural atomic arms, 1STP 32 chains × 64 paired launches
+per image (after a 3PTB predecessor) and 10GS 1,024 chains × 8 pairs per
+shape and image did not reproduce an outlier. The latter used distinct
+four-proposal trajectories and clones of logical chain 1023 with no
+proposals; only physical lanes 992–1023 were traced and all 1,024 final
+states checked. The instrumentation can change timing. This does not
+clear CR07 or attribute earlier failures to CAS order. Evidence:
+`atomic-controls-proof1`, `atomic-cycle-proof1`, `atomic-large-proof1`.
+
 ## Recovery and isolated controls (2027-01-01)
+
+`grid-idle-live2` injected an allocation code 2 before the third regular
+receptor-grid allocation. The exact retry kept the held load reservation,
+released one unrequested private idle grid, and later loaded it again
+(four allocation calls with no injection, six including the failed call
+with injection). All 64 tasks completed in both arms with one attempt each,
+192 stored poses and 131,062,826 evaluations per arm. Stored outputs and
+effort signatures matched. This exercised the CUDA path with a synthetic
+error; it did not exhaust GPU memory. The first verifier stopped because
+it assumed the zero-valued optional retry counter was present. Its raw
+control is retained.
 
 `wave-sim-live2` **failed exact equivalence**. In a 96-task atomic ABBA
 check both simulated failures reclaimed 15 reserved suffix workspaces and
@@ -807,6 +833,28 @@ usage is not this process's allocation or proof of another kernel's
 execution. The new selection marker fired in every B arm. Timing is
 inconclusive under these conditions; retain FIFO as the default.
 
+`lpt-live2` ran the same `34113a43` binary, PTX and task set in both
+arms, changing only order inside each 32-task window. It preserved every
+receptor position, the first use of each receptor, input and seed; B
+orders eligible positions by torsion count and then atom count. The
+first replay rejected B's intentional physical order change; the corrected
+replay checks each arm's own manifest order and compares payload/effort by
+ID. All 26 DBs matched (20,320 rows); per-task grid cache hit/miss status
+was unchanged across the 20 measured 1k runs. Median 42.59 → 43.00/s;
+paired +0.77% [−1.83%, +11.84%], 6/10 wins. The `resident_tail` stage
+median fell 376 → 283 ms per 1k screen, but `resident_wait_snapshot`
+was unchanged at about 14.30 s. These clocks overlap and GPU use was
+shared. No demonstrated throughput gain or production reordering.
+
+`refilljg-live1` isolated `--refill-before-observe` on the same
+`34113a43` host executable with private `joint_guard` PTX and depth 8.
+The 26 databases (20,320 task rows) matched stored outputs and effort.
+The 1k marginal medians were 50.45 → 50.70 tasks/s; paired +0.54%
+[−10.06%, +0.75%], 6/10 wins. The snapshot wait stage medians fell
+10.62 → 9.41 s per 1k, but this is neither a disjoint wall-time saving
+nor evidence that a particular refill fired. Peak pending medians stayed
+24 and device use was shared. Keep refill opt-in; no scaling claim.
+
 `invh2-live1` (host `883807d1`, RTX PRO 6000 Blackwell Max-Q) moved
 only the gradient scale reciprocal into the OPT00 evaluator's atom-loop
 preheader. All three coordinate divisions stayed rounded divisions. The
@@ -841,7 +889,32 @@ summed single-stream kernel time for the four fixtures was
 965.59 → 1013.13 ms, median paired **+6.03%** (3/10 faster; descriptive
 block interval −19.78% to +7.55%). Whole-device median VRAM use was about
 74,750 MiB during these runs; this is not a dedicated-device timing.
-No throughput speedup shown. `metadisc-proof1`; no bundled PTX change.
+No throughput speedup shown against `joint_guard`. `metadisc-proof1`;
+no bundled PTX change.
+
+`warpgeo-live1` held the `joint_guard` PTX and the host executable fixed
+and varied only the launch block size for the private ordered entry.
+Independent edge checks (including partial blocks) and four-fixture
+snapshot/effort signatures matched for 2/4/8 warps. Versus 4 warps,
+2 warps took +5.04% median paired CUDA event time (3/10 wins), and
+8 warps −3.69% (8/10 wins). Two large slowdowns in the 8-warp series
+coincided with a change from about 78,490 MiB whole-device allocation to
+under 1 GiB; both remain in the analysis (block interval −5.04% to
++87.38%). Whole-device allocation is not a per-process or utilization
+measurement. `warpgeo-scale1` replayed 26 matching result databases at
+stock work. At 1k, median 50.76 → 51.08 tasks/s, paired +0.64%, 8/10 wins
+(descriptive block interval +0.02% to +7.21%). The explicit launch marker,
+not the private binary's legacy `warp4` label, identifies the tested shape.
+This does not qualify a default or license a compounded speedup claim.
+
+The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
+order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
+census used the exact checked fixture pair tables. Pull steps fell well
+below estimated stock peer rounds on 10GS and 1HSG but with about
+4.6–5.3× the modeled 128-byte address-line touches with all pairs active;
+the smallest fixture also regressed. Half-active masks were synthetic.
+These are address estimates, not traffic or kernel times. Do not implement
+a GPU path based on this layout. Evidence: `pull-fixture-census1`.
 
 `pre1-live1` tested a standalone early pair rejection probe on four fixtures.
 Kernel median 497.14 → 476.11 ms, paired −4.20% [−4.33, −4.17], 10/10
