@@ -44,9 +44,12 @@ class SassTests(unittest.TestCase):
             '@!P6 FMUL R1, R2, R3', 'WARPSYNC.ALL', 'WARPSYNC.COLLECTIVE R0, 0x80',
             'SHFL.BFLY PT, R0, R1, R2, 0x1f', 'SHFL.IDX PT, R0, R1, R2, 0x1f',
             'LDGSTS.E [R0], [R2]', 'UFFMA UR0, UR1, UR2, UR3', 'SHF.R.U32 R0, R1, R2, R3',
+            'MATCH.ANY R29, R48', 'VOTE.ALL P0, P0', '@P2 VOTE.ANY P2, P3',
+            'VOTE.ANY R2, PT, !P2', 'VOTEU.ANY UR4, UPT, PT',
             'MOV R0, c[LDL][0x0]', 'YIELD', 'EXIT')
         self.assertEqual(probe.sass_counts(text, 'sm_120'),
-                         dict(LDL=1, STL=1, LDG=1, STG=1, FFMA=1, FADD=1, FMUL=1, WARPSYNC=2, SHFL=2))
+                         dict(LDL=1, STL=1, LDG=1, STG=1, FFMA=1, FADD=1, FMUL=1, WARPSYNC=2, SHFL=2,
+                              MATCH=1, VOTE=3, VOTEU=1))
 
     def test_reject_wrong_scope_and_incomplete_or_unsupported_listings(self):
         text = listing('LDL R0, [R1]', 'EXIT')
@@ -61,6 +64,8 @@ class SassTests(unittest.TestCase):
             text.replace('0x0000000000000000', '0x00', 1),
             text.replace('/* 0x0000000000000000 */', '', 1),
             listing('@!P9 LDL R0, [R1]'), listing('LDL..64 R0, [R1]'), listing('LDL R0,'),
+            listing('VOTE.ANY P0'), listing('VOTE.ALL P0, P1, P2, P3'),
+            listing('VOTEU.ANY UR0'), listing('MATCH.ANY R1'),
             listing('FMUL R1, R2'), listing('UNKNOWN R1'), listing('.word 0x0'), listing('LDL R0, [R1'),
             text.replace('EXIT ;', 'EXIT'), text.replace('EXIT', 'EXIT ; LDL R0, [R1]'),
         ]:

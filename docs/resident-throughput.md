@@ -130,6 +130,22 @@ again had higher SM clocks in all pairs. The matching rounded rate for
 (`wide_both`) reduced four-fixture kernel time 496.58 → 436.39 ms, paired
 −12.16% [−12.25, −11.93], 10/10 wins. Still short of 15%.
 
+`peer-report1` (offline only) compared two endpoint folds against
+`wide_both`. Replicating the remaining peer mask on all valid lanes kept
+sm_120 static MATCH/VOTE/VOTEU/SHFL/WARPSYNC counts at 4/37/0/184/136;
+subgroup shuffles changed them to 6/28/2/184/132. The resource checker
+now counts MATCH, VOTE and uniform VOTEU separately. All prior opcode
+counts matched on sm_75/89/120. `vote-archive1` failed on missing SASS
+metadata; `vote-archive2` checked 690 digest-bound listings and separately
+re-disassembled 42 legacy cubins byte-for-byte (330 distinct listings total,
+110 per architecture). The latter do not establish historical provenance.
+A CPU model matched 608,256 finite
+endpoint cases including signed zero; the two changed PTX sites used the
+peer mask for all three shuffles and retained full-warp final barriers.
+Neither result proves convergence or a speedup. Given earlier standalone
+[peer-mask regressions](../benchmarks/results/vina127_reference/PAIR_SCREEN.md#isolated-pair-experiments)
+and no reduction in static shuffle count, defer live trials. No kernel change.
+
 `owner100-1` independently checked the finalized manifests and scheduler
 receipts of both radial orders and the first joint-guard pair (six 100k
 processes). Divide each owner's 390 live intervals into ten successive

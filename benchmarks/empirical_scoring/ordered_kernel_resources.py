@@ -19,9 +19,11 @@ ENTRY = 'fd_vina_mc_chunk_warp_opt00_f32'
 EVAL = 'fd_cuda_kernels__local_opt__eval_opt00_bounded'
 OPERAND_COUNTS = {
     'LDL': 2, 'STL': 2, 'LDG': 2, 'STG': 2, 'FFMA': 4, 'FADD': 3, 'FMUL': 3,
-    'WARPSYNC': 1, 'SHFL': 5,
+    'WARPSYNC': 1, 'SHFL': 5, 'MATCH': 2, 'VOTE': 2, 'VOTEU': 3,
 }
-WARP_OPERANDS = {'WARPSYNC.ALL': 0, 'WARPSYNC.COLLECTIVE': 2}
+# cuobjdump may show VOTE.ANY with a register ballot destination in
+# addition to the predicate output. Keep uniform VOTEU sites separate.
+WARP_OPERANDS = {'WARPSYNC.ALL': (0,), 'WARPSYNC.COLLECTIVE': (2,), 'VOTE.ANY': (2, 3)}
 
 # cuobjdump prints two 64-bit words per instruction on the supported targets.
 WORD = r'/\* 0x[0-9a-fA-F]{16} \*/'
@@ -60,7 +62,7 @@ def sass_counts(output, arch):
                 or any(not arg.strip() or arg.count('[') != arg.count(']') for arg in operands)):
             raise ValueError(f'unsupported SASS instruction {mnemonic}')
         if opcode in counts:
-            if len(operands) != WARP_OPERANDS.get(mnemonic, OPERAND_COUNTS[opcode]):
+            if len(operands) not in WARP_OPERANDS.get(mnemonic, (OPERAND_COUNTS[opcode],)):
                 raise ValueError(f'malformed SASS instruction {mnemonic}')
             counts[opcode] += 1
         elif not operands and opcode not in ('NOP', 'EXIT', 'ENDCOLLECTIVE', 'YIELD'):
