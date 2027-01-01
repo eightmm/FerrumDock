@@ -227,6 +227,26 @@ ordered. At four proposals all 108 atomic hashes matched the subsequent
 `many-first1` launches, none the first. Changing placement did not reproduce
 the outlier; this does not resolve it or establish cross-path equality.
 
+`history-jan1` ran four five-launch sequences 24 times, with fresh
+workspaces per sequence. For logical chain 1,023 the 240 atomic snapshots
+matched the subsequent atomic runs and 240 in-loop ordered snapshots
+matched the ordered baseline. One atomic cell nevertheless had two
+batch effort classes; the sampled chain cannot certify the whole batch.
+
+`clone-jan1` reproduced **atomic variation before any MC proposal**.
+Stock PTX, Warp4, 10GS seed 42, logical chain 1,023 copied to every slot,
+widths 1/3/4/5/32/33/1,024, fresh 0–4 proposal prefixes, 12 repeats each.
+Atomic: 207/66,120 slot snapshots differed from the within-cell mode
+(which always matched width one). At width 1,024 after initialization
+alone, 14/12,288 differed across three mixed launches. All 14 differed
+in current energy, gradient norm and best energy bits; ten differed in
+evaluations. Iterations, RNG state and proposal count did not differ.
+Both ordered paths had zero nonmodal slots and matched each other at all
+66,120 slots. These are diagnostic clones, not independent ligand trials.
+The initialization includes local optimization, not just evaluation one.
+This does not identify the first divergent instruction or reproduce the
+specific earlier `many-first1` outlier.
+
 `shared-cross1` exported the actual per-warp shared coordinates and atom
 gradients with diagnostic PTX `d07caf52e5bf`, not the unused global scratch.
 Four fixtures, seeds 32–63, 32 chains, 12 repeats, first evaluation only.
@@ -399,7 +419,20 @@ arm, including in reverse order. These are overlapping timers, not costs
 to subtract from wall. Do not attribute the 290.53 s difference solely to
 the kernel or treat slices as independent repetitions. No default change.
 
-`jg100ba-live1` repeated the same 100k comparison in reverse order.
+`dex100-live1` tested `full_exp` in one separate 100k AB pair. Stock
+2,066.664 s → candidate 1,922.348 s, **48.39 → 52.02 tasks/s** (+7.51%),
+20.67 → 19.22 amortized ms/task. Both arms: 344 row groups, 300,000 stored
+poses, zero failed tasks, 204,467,451,175 evaluations and the reference
+signature. Mean CUDA kernel intervals fell 9.11% (nine of ten manifest
+deciles lower); ≥8 torsions −9.60%, others −8.89%. Median SM clocks were
+1,987 → 2,040 MHz and intent sync per call rose 14.40%. Nine of ten live
+blocks crossed 50 tasks/s on B, but the full run missed 55. One pair,
+no reverse-order control, not a direct comparison against `joint_guard`.
+`scale-dex3` cross-checked per-variant binary and PTX hashes across sizes.
+Worker overlap not independently audited is unknown, not zero; GPU
+exclusivity was not established. No change to the bundled PTX.
+
+`jg100ba-live1` repeated the same 100k `joint_guard` comparison in reverse order.
 `joint_guard` ran first (1,863.564 s, **53.66 tasks/s**), then stock
 (2,067.855 s, **48.36 tasks/s**), a 10.96% throughput gain. `jg100ba-proof1`
 verified the same per-task signature, 344 groups, 300,000 stored poses,
