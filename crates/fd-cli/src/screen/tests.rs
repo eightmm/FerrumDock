@@ -269,6 +269,79 @@ fn loading_grid_may_settle_its_own_representative_before_oom_retry() {
 }
 
 #[test]
+fn grid_retry_releases_only_the_largest_private_idle_grid() {
+    let config = PipelineConfig {
+        target_batch: 1,
+        max_wait: 0,
+        host_items: 1,
+        host_bytes: 65536,
+        output_items: 1,
+        output_bytes: 65536,
+        staging_bytes: 16384,
+        alignment: 1,
+        seed: 1,
+    };
+    let device = DeviceCapacity {
+        ordinal: 0,
+        slots: 1,
+        bytes: 65536,
+        grid_entries: 8,
+    };
+    let mut pipe = StreamingPipeline::new(config, vec![device], [TaskId(0)]).unwrap();
+    let mut grids = BTreeMap::new();
+    let mut resident = BTreeMap::new();
+    for (key, bytes) in [
+        ("pinned", 500_u64),
+        ("requested", 400),
+        ("shared", 300),
+        ("large", 200),
+        ("small", 100),
+    ] {
+        let load = pipe.start_grid_load(0, key, bytes).unwrap();
+        pipe.finish_grid_load(load, Ok(()), 0).unwrap();
+        grids.insert(key.to_owned(), Rc::new(()));
+        resident.insert(key.to_owned(), bytes);
+    }
+    // A scheduler pin that the `Rc` count does not show.
+    let mut spec = placeholder_spec(0);
+    spec.key.grid_key = "pinned".into();
+    pipe.admit(spec).unwrap();
+    pipe.finish_preparation(TaskId(0), Ok(()), 0).unwrap();
+    let _ticket = pipe.dispatch(0).unwrap().unwrap();
+    let _shared = Rc::clone(&grids["shared"]);
+    let held = pipe.start_grid_load(0, "target", 40).unwrap();
+    let charged = pipe.wave_usage().2;
+
+    let mut release = |pipe: &mut StreamingPipeline, requested: &[&str], target_bytes: u64| {
+        let requested = requested.iter().copied().collect();
+        release_retry_grid(
+            pipe,
+            0,
+            &mut grids,
+            &mut resident,
+            &requested,
+            ("target", target_bytes),
+        )
+    };
+    // The byte ledger disagrees with the scheduler.
+    assert!(!release(&mut pipe, &["requested"], 41));
+    // The scheduler rejects the selected grid: do not try another one.
+    assert!(!release(&mut pipe, &["requested"], 40));
+    assert_eq!(pipe.wave_usage().2, charged);
+    assert!(release(&mut pipe, &["pinned", "requested"], 40));
+    assert_eq!(pipe.wave_usage().2, charged - 200);
+    assert_eq!(pipe.scheduler_usage().pending_loads, 1);
+    assert_eq!(pipe.scheduler_usage().grid_pins, 1);
+    assert!(grids.keys().eq(resident.keys()));
+    assert!(grids.keys().eq(["pinned", "requested", "shared", "small"]));
+
+    // The held reservation still completes, and the released key can reload.
+    pipe.finish_grid_load(held, Ok(()), 0).unwrap();
+    let reload = pipe.start_grid_load(0, "large", 200).unwrap();
+    pipe.finish_grid_load(reload, Ok(()), 0).unwrap();
+}
+
+#[test]
 fn grid_load_reports_rejection_before_any_eviction() {
     use fd_optim::streaming::PipelineError;
 

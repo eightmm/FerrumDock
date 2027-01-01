@@ -3067,6 +3067,45 @@ fn retry_grid_build(error: &fd_cli::cuda_runtime::GridBuildError, retried: bool)
         if crate::dock::device_allocation_oom(e))
 }
 
+// Only for the exact retry of a held load, after active CUDA work drains.
+// Release at most the largest idle grid that no prepared task requests and
+// only this cache owns. Any ledger disagreement declines the release.
+fn release_retry_grid<G>(
+    pipeline: &mut StreamingPipeline,
+    device: u32,
+    grids: &mut BTreeMap<String, Rc<G>>,
+    resident: &mut BTreeMap<String, u64>,
+    requested: &BTreeSet<&str>,
+    (target, target_bytes): (&str, u64),
+) -> bool {
+    let (usage, _, charged) = pipeline.wave_usage();
+    let ledger: u128 = resident.values().map(|&bytes| u128::from(bytes)).sum();
+    if usage.pending_loads != 1
+        || charged != ledger + u128::from(target_bytes)
+        || !grids.keys().eq(resident.keys())
+    {
+        return false;
+    }
+    let Some(victim) = grids
+        .iter()
+        .filter(|(key, grid)| {
+            key.as_str() != target
+                && !requested.contains(key.as_str())
+                && Rc::strong_count(grid) == 1
+        })
+        .max_by_key(|(key, _)| resident[*key])
+        .map(|(key, _)| key.clone())
+    else {
+        return false;
+    };
+    if pipeline.invalidate_grid(device, &victim).is_err() {
+        return false;
+    }
+    grids.remove(&victim);
+    resident.remove(&victim);
+    true
+}
+
 fn release_dispatch_grids(
     resident: &mut BTreeMap<String, u64>,
     evicted: &[String],
@@ -4362,6 +4401,26 @@ fn drive_loop(
                 // Draining can repopulate the idle and retired lists. Don't
                 // re-reserve bytes or replay evictions on the held load.
                 release();
+                let requested: BTreeSet<&str> = live
+                    .values()
+                    .map(|l| l.key.as_str())
+                    .chain(
+                        deferred
+                            .iter()
+                            .filter_map(|(p, _)| p.as_ref().ok().map(|p| p.1.as_str())),
+                    )
+                    .collect();
+                if release_retry_grid(
+                    &mut pipeline,
+                    device,
+                    grids,
+                    resident_grid_bytes,
+                    &requested,
+                    (&key, bytes),
+                ) {
+                    fresh.retain(|k| grids.contains_key(k));
+                    stats.grid_evictions += 1;
+                }
                 stats.grid_oom_exact_retries += 1;
                 Ok(load)
             } else {

@@ -1485,11 +1485,14 @@ a prior attempt with unknown effort leaves the combined spend unknown.
 During `screen`, a regular CUDA receptor grid load can retry once on a
 `cuMemAlloc_v2` out-of-memory error (driver code 2). The owner keeps the
 same grid reservation, pauses new resident dispatch and grid loads, drains
-active workspaces and releases idle allocations before retrying. With no
-active work the retry is immediate, even if there was nothing to reclaim:
-it can still recover a transient allocation failure. The counter records a
-retry, not a successful reclaim. No new task attempt is created; a resume
-intent may already exist before dispatch. The optional `batches.grid_oom_exact_retries` counts these retries
+active workspaces and releases idle allocations before retrying. It may
+also evict one idle cached grid if the cache and reservation ledgers agree,
+no prepared task needs it, and neither a pin nor another handle retains it.
+This is counted as a grid eviction. With no active work the retry is
+immediate, even if there was nothing to reclaim: it can still recover a
+transient allocation failure. The counter records a retry, not a successful
+reclaim. No new task attempt is created; a resume intent may already exist
+before dispatch. The optional `batches.grid_oom_exact_retries` counts these retries
 in this invocation and is omitted when zero. `grid_build_failed_ms_total`
 includes failed tries even when the retry succeeds; `grid_cache.build_failures`
 counts only failed loads after any retry. This does not retry launch or
