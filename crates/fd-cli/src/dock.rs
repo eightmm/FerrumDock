@@ -81,8 +81,8 @@ use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOu
 use fd_cli::cuda_runtime::cuda_grid_header;
 pub(crate) use fd_cli::cuda_runtime::grid_node_counts;
 use fd_cli::cuda_runtime::{
-    build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
-    cuda_variant, cuda_variant_params,
+    build_cuda_grid_checked, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome,
+    cuda_opt_start, cuda_variant, cuda_variant_params, GridBuildError,
 };
 use fd_cli::finalization::{
     select_ranked_poses, validate_geometry, ArchiveReclusterSpec, InfeasiblePool, RankedPose,
@@ -3259,9 +3259,9 @@ fn select_idle_workspace<W>(
         .map(|(i, _)| i)
 }
 
-/// Called only for a fresh workspace constructor, before this subchunk's
-/// starts, RNG, or MC initialization. Never classify launch/sync errors here.
-fn workspace_allocation_oom(error: &fd_cuda::CudaError) -> bool {
+/// Only a device allocation failure during grid or workspace construction
+/// before dispatch is retryable here. Never classify launch or sync errors.
+pub(crate) fn device_allocation_oom(error: &fd_cuda::CudaError) -> bool {
     matches!(
         error,
         fd_cuda::CudaError::DriverCallFailed {
@@ -3272,7 +3272,7 @@ fn workspace_allocation_oom(error: &fd_cuda::CudaError) -> bool {
 }
 
 fn defer_workspace_oom(error: &fd_cuda::CudaError, active: usize) -> bool {
-    active > 0 && workspace_allocation_oom(error)
+    active > 0 && device_allocation_oom(error)
 }
 
 impl ResidentPool {
@@ -3292,7 +3292,7 @@ impl ResidentPool {
             fresh
         };
         let first = attempt(self);
-        if !first.as_ref().is_err_and(workspace_allocation_oom) {
+        if !first.as_ref().is_err_and(device_allocation_oom) {
             return first;
         }
         // These idle workspaces left the pool during wave planning. Release
@@ -6383,7 +6383,7 @@ impl ContinuousResident {
         let can_reclaim = !pool.idle.is_empty()
             || !self.pending_drop.is_empty()
             || (bucket.is_some() && requested_bytes > exact_bytes);
-        if can_reclaim && first.as_ref().is_err_and(workspace_allocation_oom) {
+        if can_reclaim && first.as_ref().is_err_and(device_allocation_oom) {
             self.flush_pending_drop(pool);
             pool.clear_idle("resident_drop_oom");
             pool.workspace_oom_exact_retries += 1;
@@ -9473,6 +9473,13 @@ impl DockGrid {
         prepared: &PreparedDock,
         session: Option<&CudaSession>,
     ) -> Result<Self, (u8, String)> {
+        Self::build_for_screen(prepared, session).map_err(GridBuildError::into_cli)
+    }
+
+    pub(crate) fn build_for_screen(
+        prepared: &PreparedDock,
+        session: Option<&CudaSession>,
+    ) -> Result<Self, GridBuildError> {
         Self::build_internal(prepared, session, false, MULTISEED_DEVICE_BUDGET_BYTES)
     }
 
@@ -9482,6 +9489,7 @@ impl DockGrid {
         session: Option<&CudaSession>,
     ) -> Result<Self, (u8, String)> {
         Self::build_internal(prepared, session, true, MULTISEED_DEVICE_BUDGET_BYTES)
+            .map_err(GridBuildError::into_cli)
     }
 
     fn build_internal(
@@ -9489,7 +9497,7 @@ impl DockGrid {
         session: Option<&CudaSession>,
         ligand_types_only_on_cpu: bool,
         _device_budget_bytes: u64,
-    ) -> Result<Self, (u8, String)> {
+    ) -> Result<Self, GridBuildError> {
         let cfg = &prepared.cfg;
         let start = Instant::now();
         match session {
@@ -9552,10 +9560,11 @@ impl DockGrid {
                     {
                         return Err(usage_err(format!(
                             "{STERIC_CONTROL} requires counted Vina resident MC"
-                        )));
+                        ))
+                        .into());
                     }
                     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-                    return Err(usage_err("projected CUDA control requires 64-bit Linux"));
+                    return Err(usage_err("projected CUDA control requires 64-bit Linux").into());
                     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                     fd_cli::cuda_runtime::build_box_clamped_vina_grid(
                         session,
@@ -9563,7 +9572,7 @@ impl DockGrid {
                         cfg.spacing,
                     )?
                 } else {
-                    build_cuda_grid(
+                    build_cuda_grid_checked(
                         session,
                         &prepared.system,
                         cfg.spacing,
@@ -9684,7 +9693,8 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         candidate_audit::header(&prepared).map_err(exec_err)?;
     }
     let device_budget = MULTISEED_DEVICE_BUDGET_BYTES;
-    let grid = DockGrid::build_internal(&prepared, session.as_ref(), true, device_budget)?;
+    let grid = DockGrid::build_internal(&prepared, session.as_ref(), true, device_budget)
+        .map_err(GridBuildError::into_cli)?;
     let run =
         prepared.search_with_device_budget(&grid, session.as_ref(), grid.charge, device_budget)?;
     let grid_build_ms = run.charge.build_ms;

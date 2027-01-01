@@ -21,7 +21,10 @@ fn exact_oom_retry_is_counted_separately_from_splits_and_task_attempts() {
     let telemetry = summarize_telemetry(&outcome, 1.0);
     assert!(!format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0)
         .contains("workspace_oom_exact_retries"));
+    assert!(!format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0)
+        .contains("grid_oom_exact_retries"));
     let worker = Stats {
+        grid_oom_exact_retries: 3,
         workspace_oom_exact_retries: 1,
         ..Default::default()
     };
@@ -30,6 +33,39 @@ fn exact_oom_retry_is_counted_separately_from_splits_and_task_attempts() {
     let report = format_batch_json(&cfg, &tasks, &outcome, &telemetry, 1.0);
     parse_json(&report).unwrap();
     assert!(report.contains(r#""workspace_oom_splits": 0, "workspace_oom_exact_retries": 2"#));
+    assert!(report.contains(r#""grid_oom_exact_retries": 6"#));
+}
+
+#[test]
+fn grid_retry_preserves_load_until_drain_and_never_retries_a_second_time() {
+    use fd_cli::cuda_runtime::GridBuildError;
+    use fd_cuda::CudaError;
+    let failed =
+        |fn_name, code| GridBuildError::Device(CudaError::DriverCallFailed { fn_name, code });
+    let oom = failed("cuMemAlloc_v2", 2);
+    assert!(retry_grid_build(&oom, false));
+    assert!(!retry_grid_build(&oom, true));
+    assert!(!retry_grid_build(&failed("cuMemAllocHost_v2", 2), false));
+    assert!(!retry_grid_build(&failed("cuMemAlloc_v2", 700), false));
+    assert!(!retry_grid_build(
+        &GridBuildError::from((3, "cuMemAlloc_v2: 2".into())),
+        false
+    ));
+
+    let mut held = Some((1, "original reservation"));
+    for active in [4, 3, 1] {
+        assert!(!can_dispatch_resident(active, held.is_some(), 8));
+        assert!(wait_for_resident_chunk(
+            true,
+            false,
+            true,
+            held.is_some(),
+            true
+        ));
+        assert_eq!(take_oom_retry(&mut held, active), None);
+    }
+    assert_eq!(take_oom_retry(&mut held, 0), Some("original reservation"));
+    assert_eq!(take_oom_retry(&mut held, 0), None);
 }
 
 #[test]
@@ -169,6 +205,67 @@ fn wave_history_counts_writer_acks_and_observes_live_leases_once_per_crossing() 
     // The last task is writing; previously dispatched tasks are not queued.
     assert_eq!(sample.ready, 0);
     assert_eq!(sample.ready_wait.unwrap().0, n as u64);
+}
+
+#[test]
+fn loading_grid_may_settle_its_own_representative_before_oom_retry() {
+    let config = PipelineConfig {
+        target_batch: 1,
+        max_wait: 0,
+        host_items: 3,
+        host_bytes: 65536,
+        output_items: 3,
+        output_bytes: 65536,
+        staging_bytes: 16384,
+        alignment: 1,
+        seed: 1,
+    };
+    let device = DeviceCapacity {
+        ordinal: 0,
+        slots: 2,
+        bytes: 65536,
+        grid_entries: 2,
+    };
+    let mut pipe = StreamingPipeline::new(config, vec![device], (0..3).map(TaskId)).unwrap();
+    for (index, key, bytes) in [(0, "first", 1), (1, "second", 65535), (2, "second", 1)] {
+        let mut spec = placeholder_spec(index);
+        spec.key.grid_key = key.into();
+        spec.work.device_bytes = bytes;
+        pipe.admit(spec).unwrap();
+        pipe.finish_preparation(TaskId(index as u64), Ok(()), 0)
+            .unwrap();
+    }
+    let first = pipe.start_grid_load(0, "first", 16).unwrap();
+    pipe.finish_grid_load(first, Ok(()), 0).unwrap();
+    let active = pipe.dispatch(0).unwrap().unwrap();
+    assert_eq!(active.tasks[0].id, TaskId(0));
+    assert!(pipe.ledger().terminal(TaskId(1)).is_none());
+    let load = pipe.start_grid_load(0, "second", 16).unwrap();
+    assert!(matches!(
+        pipe.ledger().terminal(TaskId(1)),
+        Some(TerminalStatus::Failed(Failure::Capacity))
+    ));
+    assert!(pipe.ledger().terminal(TaskId(2)).is_none());
+    let mut retry = Some((1, (1usize, load)));
+    let mut live = vec![1usize, 2];
+    live.retain(|&i| !retire_before_dispatch(&pipe, i, &retry));
+    assert_eq!(live, [1, 2]);
+    assert!(take_oom_retry(&mut retry, 1).is_none());
+    let done = active
+        .tasks
+        .iter()
+        .map(|a| (a.id, a.attempt, Ok(())))
+        .collect();
+    pipe.complete_batch(active.id, BatchOutcome::Finished(done))
+        .unwrap();
+    let (index, load) = take_oom_retry(&mut retry, 0).unwrap();
+    assert!(live.contains(&index));
+    pipe.finish_grid_load(load, Ok(()), 1).unwrap();
+    assert_eq!(pipe.scheduler_usage().pending_loads, 0);
+    assert!(retire_before_dispatch(&pipe, 1, &retry));
+    let next = pipe.dispatch(1).unwrap().unwrap();
+    assert_eq!(next.tasks.len(), 1);
+    assert_eq!(next.tasks[0].id, TaskId(2));
 }
 
 #[test]

@@ -29,12 +29,43 @@ pub fn build_cuda_grid(
     spacing: f64,
     profile: ScoringProfileId,
 ) -> InputResult<(GpuReceptorGrid, [usize; 3], PairBatchTiming)> {
+    build_cuda_grid_checked(session, system, spacing, profile).map_err(GridBuildError::into_cli)
+}
+
+/// Keep device errors typed until the screening owner decides whether to retry.
+#[derive(Debug)]
+pub enum GridBuildError {
+    Cli((u8, String)),
+    Device(fd_cuda::CudaError),
+}
+
+impl From<(u8, String)> for GridBuildError {
+    fn from(value: (u8, String)) -> Self {
+        Self::Cli(value)
+    }
+}
+
+impl GridBuildError {
+    pub fn into_cli(self) -> (u8, String) {
+        match self {
+            Self::Cli(error) => error,
+            Self::Device(error) => exec_err(format!("CUDA grid build failed: {error}")),
+        }
+    }
+}
+
+pub fn build_cuda_grid_checked(
+    session: &CudaSession,
+    system: &MolecularSystem,
+    spacing: f64,
+    profile: ScoringProfileId,
+) -> Result<(GpuReceptorGrid, [usize; 3], PairBatchTiming), GridBuildError> {
     let profile = scoring_profile(profile);
     let (header, nodes) = cuda_grid_header(system, spacing)?;
     let sites = receptor_sites(system, profile)?;
     let (grid, timing) = session
         .build_grid_on_device(header, &sites, profile.default_weights(), profile)
-        .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
+        .map_err(GridBuildError::Device)?;
     Ok((grid, nodes, timing))
 }
 

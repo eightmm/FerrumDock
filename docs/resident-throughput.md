@@ -130,6 +130,11 @@ again had higher SM clocks in all pairs. The matching rounded rate for
 (`wide_both`) reduced four-fixture kernel time 496.58 → 436.39 ms, paired
 −12.16% [−12.25, −11.93], 10/10 wins. Still short of 15%.
 
+`align1-live1` (`radalign` on top of `wide_both`, unchanged host allocation)
+reduced the same four-fixture kernel time from 496.79 to 435.92 ms, paired
+−12.24% [−12.40, −12.17], 10/10 wins. The control was stock, not `wide_both`;
+this does not establish an incremental alignment gain or a throughput result.
+
 `inline-jan-live1` / `inline-jan-proof1` compared an explicit output worker
 and 20-thread budget with inline publication and a two-thread budget. Both
 used the same `83914918` binary, affinity, ordered depth 8 and separate DB
@@ -236,6 +241,14 @@ Both control and retry matched 131,062,826 evaluations and 192 stored poses.
 Failing the retry too left 16 failures on that receptor, 48 successful tasks
 and 98,179,276 evaluations. All three runs had 64 journal attempts. No
 physical exhaustion or active-stream drain is inferred from this check.
+
+`grid-active-live1` used four contiguous receptor groups and depth 20.
+The first checker failed by assuming each scheduler visit retired a ticket.
+`grid-active-proof2` replayed the unchanged logs, checking the exact active
+and ticket sequences 4,4,4,3,1,0 and observed queue 4,4,4,5,7,0 for both
+injections. The retry used the same representative and byte count, with no
+intervening load. Journal, DB, failures and per-task results matched the
+corresponding depth-8 expectations. Injection is still not physical OOM.
 
 `recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
 `recovery_wave.py` with `--backend cpu --count 768 --multi-overlap

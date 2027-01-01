@@ -1864,6 +1864,7 @@ struct Stats {
     grid_cache_misses: usize,
     grid_evictions: usize,
     grid_build_failures: usize,
+    grid_oom_exact_retries: usize,
     grid_build_ms: f64,
     grid_build_failed_ms: f64,
     batches: usize,
@@ -3060,6 +3061,12 @@ fn reserve_grid_load(
     Ok(load)
 }
 
+fn retry_grid_build(error: &fd_cli::cuda_runtime::GridBuildError, retried: bool) -> bool {
+    !retried
+        && matches!(error, fd_cli::cuda_runtime::GridBuildError::Device(e)
+        if crate::dock::device_allocation_oom(e))
+}
+
 fn release_dispatch_grids(
     resident: &mut BTreeMap<String, u64>,
     evicted: &[String],
@@ -3069,6 +3076,20 @@ fn release_dispatch_grids(
         resident.remove(key);
     }
     budget.saturating_sub(resident.values().sum())
+}
+
+type DeferredGrid = (usize, (usize, fd_optim::streaming::GridLoad));
+
+fn retire_before_dispatch(
+    pipeline: &StreamingPipeline,
+    index: usize,
+    retry: &Option<DeferredGrid>,
+) -> bool {
+    // Declaring the grid size may settle the representative for capacity
+    // while smaller tasks still need the load. Keep its prepared receptor
+    // until the token is resolved, even if the task itself is terminal.
+    pipeline.ledger().terminal(TaskId(index as u64)).is_some()
+        && retry.as_ref().is_none_or(|(_, (held, _))| *held != index)
 }
 
 // Continuous tickets contain one task each. Completed observations stay in
@@ -3229,6 +3250,8 @@ fn drive_loop(
     }
     let mut continuous_tickets: BTreeMap<usize, ActiveContinuousTicket> = BTreeMap::new();
     let mut deferred_launch: Option<(usize, ActiveContinuousTicket)> = None;
+    // Keep the scheduler's load token until all active workspaces retire.
+    let mut deferred_grid: Option<DeferredGrid> = None;
     let mut completed_observe: Vec<CompletedContinuous> = Vec::new();
     // Declared before `overlap` so `overlap` stops first, then `continuous`
     // drains every active CUDA stream before `continuous_tickets`, `grids` and
@@ -3424,7 +3447,7 @@ fn drive_loop(
         let settled: Vec<usize> = live
             .keys()
             .copied()
-            .filter(|i| pipeline.ledger().terminal(TaskId(*i as u64)).is_some())
+            .filter(|&i| retire_before_dispatch(&pipeline, i, &deferred_grid))
             .collect();
         for index in settled {
             let entry = live.remove(&index).expect("live task");
@@ -3714,7 +3737,7 @@ fn drive_loop(
             // Dispatch any ready 1-task tickets and launch Round 0 immediately.
             while can_dispatch_resident(
                 cont.active_len(),
-                deferred_launch.is_some(),
+                deferred_launch.is_some() || deferred_grid.is_some(),
                 max_active_slots,
             ) {
                 let Some(ticket) = pipeline
@@ -3834,7 +3857,7 @@ fn drive_loop(
                     cont.has_pending(),
                     cont.active_len() >= max_active_slots,
                     can_admit_more,
-                    deferred_launch.is_some(),
+                    deferred_launch.is_some() || deferred_grid.is_some(),
                     progress,
                 );
             if need_wait {
@@ -4286,15 +4309,28 @@ fn drive_loop(
         let mut loads_started = 0usize;
         // The deferred ticket already owns its grid. Do not allocate a new
         // grid ahead of the pending workspace retry, even for the first load.
-        while deferred_launch.is_none() && loads_started < load_limit {
-            let head = live
-                .iter()
-                .find(|(_, l)| !grids.contains_key(&l.key) && !grid_errors.contains_key(&l.key))
-                .map(|(i, l)| (*i, l.key.clone(), l.grid_bytes));
-            let Some((index, key, bytes)) = head else {
-                break;
+        while deferred_launch.is_none() && (deferred_grid.is_some() || loads_started < load_limit) {
+            let (index, entry, held) = if deferred_grid.is_some() {
+                let active = continuous.as_ref().map_or(0, |c| c.active_len());
+                let Some((index, load)) = take_oom_retry(&mut deferred_grid, active) else {
+                    break;
+                };
+                let entry = live
+                    .get(&index)
+                    .ok_or_else(|| exec_err("deferred grid load lost its prepared receptor"))?;
+                (index, entry, Some(load))
+            } else {
+                let Some((&index, entry)) = live.iter().find(|(_, l)| {
+                    !grids.contains_key(&l.key) && !grid_errors.contains_key(&l.key)
+                }) else {
+                    break;
+                };
+                (index, entry, None)
             };
-            if loads_started >= 1 {
+            let key = entry.key.clone();
+            let bytes = entry.grid_bytes;
+            let retried = held.is_some();
+            if !retried && loads_started >= 1 {
                 let resident_bytes: u64 = resident_grid_bytes.values().copied().sum();
                 let live_ws_bytes: u64 = live
                     .values()
@@ -4316,23 +4352,35 @@ fn drive_loop(
             }
             let progress_before_load = progress;
             progress = true;
-            loads_started += 1;
-            match reserve_grid_load(&mut pipeline, device, &key, bytes, || {
+            let mut release = || {
                 if let Some(cont) = continuous.as_mut() {
                     cont.flush_pending_drop(&mut resident_pool);
                 }
                 resident_pool.clear_idle("resident_drop_grid_load");
-            }) {
+            };
+            let reservation = if let Some(load) = held {
+                // Draining can repopulate the idle and retired lists. Don't
+                // re-reserve bytes or replay evictions on the held load.
+                release();
+                stats.grid_oom_exact_retries += 1;
+                Ok(load)
+            } else {
+                loads_started += 1;
+                reserve_grid_load(&mut pipeline, device, &key, bytes, release)
+            };
+            match reservation {
                 Ok(load) => {
                     let evicted_any = !load.evicted_grids().is_empty();
-                    stats.grid_evictions += load.evicted_grids().len();
-                    for evicted in load.evicted_grids() {
-                        grids.remove(evicted);
-                        resident_grid_bytes.remove(evicted);
-                        fresh.remove(evicted);
+                    if !retried {
+                        stats.grid_evictions += load.evicted_grids().len();
+                        for evicted in load.evicted_grids() {
+                            grids.remove(evicted);
+                            resident_grid_bytes.remove(evicted);
+                            fresh.remove(evicted);
+                        }
                     }
                     let grid_start = Instant::now();
-                    match DockGrid::build(&live[&index].prepared, session) {
+                    match DockGrid::build_for_screen(&entry.prepared, session) {
                         Ok(grid) => {
                             stats.grid_build_ms += grid.charge.build_ms;
                             pipeline
@@ -4341,14 +4389,21 @@ fn drive_loop(
                             resident_grid_bytes.insert(key.clone(), bytes);
                             grids.insert(key.clone(), Rc::new(grid));
                             fresh.insert(key);
-                            if evicted_any {
+                            if evicted_any || retried {
                                 break;
                             }
                         }
-                        Err((_, message)) => {
-                            stats.grid_build_failures += 1;
+                        Err(error) => {
                             stats.grid_build_failed_ms +=
                                 grid_start.elapsed().as_secs_f64() * 1000.0;
+                            if retry_grid_build(&error, retried) {
+                                // Admission may already have a durable intent. Retain
+                                // the load and retry without a new task attempt.
+                                deferred_grid = Some((1, (index, load)));
+                                continue;
+                            }
+                            stats.grid_build_failures += 1;
+                            let (_, message) = error.into_cli();
                             grid_errors
                                 .insert(key, format!("receptor grid build failed: {message}"));
                             pipeline
@@ -4386,6 +4441,7 @@ fn drive_loop(
             && continuous.as_ref().is_none_or(|c| c.is_empty())
             && completed_observe.is_empty()
             && deferred_launch.is_none()
+            && deferred_grid.is_none()
         {
             break;
         }
@@ -4407,6 +4463,7 @@ fn drive_loop(
                 }
                 if !continuous_tickets.is_empty()
                     || deferred_launch.is_some()
+                    || deferred_grid.is_some()
                     || !completed_observe.is_empty()
                 {
                     // cancel() cannot settle Executing tickets. Keep durable
@@ -4538,6 +4595,7 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.grid_cache_misses += source.grid_cache_misses;
     total.grid_evictions += source.grid_evictions;
     total.grid_build_failures += source.grid_build_failures;
+    total.grid_oom_exact_retries += source.grid_oom_exact_retries;
     total.grid_build_ms += source.grid_build_ms;
     total.grid_build_failed_ms += source.grid_build_failed_ms;
     total.batches += source.batches;
@@ -5425,7 +5483,7 @@ fn write_batch_json(
         finite(s.grid_build_ms)
     );
     let _ = writeln!(out, "  }},");
-    let retries = if s.workspace_oom_exact_retries == 0 {
+    let mut retries = if s.workspace_oom_exact_retries == 0 {
         String::new()
     } else {
         format!(
@@ -5433,6 +5491,14 @@ fn write_batch_json(
             s.workspace_oom_exact_retries
         )
     };
+    if s.grid_oom_exact_retries != 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            retries,
+            "\"grid_oom_exact_retries\": {}, ",
+            s.grid_oom_exact_retries
+        );
+    }
     let _ = writeln!(
         out,
         "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {}, \"workspace_reuses\": {}, \"workspace_oom_splits\": {}, {retries}\"slot_refills\": {}, \"ready_bypasses\": {}, \"peak_pending_chunks\": {}, \"peak_estimated_workspace_bytes\": {} }},",
