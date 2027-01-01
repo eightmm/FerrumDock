@@ -43,8 +43,15 @@ on CPU. [Warp-cooperative search and bounded multi-ligand probes](benchmarks/res
 now replace the serial GPU pilot in the research example. [Stock 1.2.7
 comparisons](benchmarks/results/vina127_reference/DIRECT.md) show 79 vs 74
 Top-1 symmetry hits for upstream vs the older strict Rust CPU arm on 139
-prepared PB2 targets. The later [CPU search audit](benchmarks/results/vina127_reference/CPP_SEARCH.md)
-with Vina finalization reached 81/139, but 50 targets still differ in output.
+prepared PB2 targets. The historical [CPU search audit](benchmarks/results/vina127_reference/CPP_SEARCH.md)
+with Vina finalization reached 81/139 and differed on 50 serialized outputs.
+On 2027-01-02 the separate strict CPU FP64 reference completed the
+[fixed 139-target outer search replay](docs/review-7ff794cc.md#follow-up-verification-2026-12-27):
+1,112 chains, 25,415,880 proposals and 51,233,962 observed events matched
+pinned Vina 1.2.7 under the existing pose tolerance, with 1,237,801,853
+evaluations per engine and matching serialized outputs. This verifies the
+observed search endpoints and work on that exposed serial CPU cohort,
+not internal line-search/gradient states, blind accuracy, or default CUDA.
 [Wide GPU search](benchmarks/results/vina127_reference/WIDE.md) now supports
 1,024 chains per search. On four fixtures, shortening chains at fixed proposal
 count reduced wall time but increased evaluation counts and lost a flexible

@@ -201,8 +201,15 @@ Both passed driver-free smoke and contained the same device lock and 20 exact
 external package entries bound to the bundled kernel manifest. The build was
 untracked-only dirty (`dirty=true`, `tracked_modified=false`). The exact
 new archive also passed the same host's driver-only CUDA module and pair
-smoke (`portable-device-driver1`). This still is not a clean build, a
-second-host check, or closure of any licensing blocker.
+smoke (`portable-device-driver1`), followed by all 19 WS26 rows on that exact
+executable (`portable-whole1`, 15 CPU and four live CUDA). CPU and ordered
+CUDA each recovered a 256-task screen from actual ENOSPC on a privately
+size-limited tmpfs with identical backend-specific clean and restored
+outputs. For the separately labeled `acc54e45` checkout binary the expanded
+release inventory is **incomplete**: 19 passed, 85 not run, two unsupported.
+The expanded checkout-label validation refuses substituting the older
+archive; its exact-binary WS26 results remain valid. None of this is a
+clean build, second-host check, or closure of any licensing blocker.
 
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared

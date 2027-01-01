@@ -403,6 +403,28 @@ Neither case is part of the 15-proposal throughput gate. The follow-up
 Other compute contexts remained present. This does not reproduce a large
 constant loss at 1k or establish non-regression at 100k. Keep the observed
 100k timing in the record; repeat on an exclusive device before attributing it.
+At the first owner sample above 90k terminal tasks to exit, the two runs
+observed 26.97 → 16.72 tasks/s. The last *input-order* decile of matched
+rows had +66.65% summed kernel-event time. These are different windows;
+concurrent event sums are not wall, and neither isolates the slowdown's
+cause (`db-elide-soak-tail1`).
+
+The `portable-enospc-union1-proof` replay independently checked actual
+Linux error 28 in private 32 MiB tmpfs mounts with the exact internal
+package executable. CPU and ordered CUDA each recovered all 256 tasks,
+768 stored poses and clean-vs-restored per-ID equality within that backend.
+The CPU/CUDA runs reused 25/24 committed tasks, retried 5/32 open intents,
+and recorded 1,078,042/523,877,619 evaluations. Each preserved the durable
+journal byte prefix and validated an idempotent finalized resume. This
+is not shared-disk exhaustion, GPU OOM, power loss or CPU/CUDA equivalence.
+
+`text-top-live1` checked private borrowed-key rejection during ranked
+text-DB export from a 347 MiB, 100k-row archive. Top-100 and Top-2,000
+(one pose/task) matched an independent sorted-SDF byte oracle. The rank
+stage shortened about 20%, but end-to-end medians were 364.57 → 364.92 ms
+and 1,568.65 → 1,568.87 ms (ten pairs each), with full digest verification
+and durable output retained. Do not adopt this micro-optimization as an
+export speedup.
 
 `grid-idle-live2` injected an allocation code 2 before the third regular
 receptor-grid allocation. The exact retry kept the held load reservation,
