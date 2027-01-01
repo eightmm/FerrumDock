@@ -399,6 +399,24 @@ arm, including in reverse order. These are overlapping timers, not costs
 to subtract from wall. Do not attribute the 290.53 s difference solely to
 the kernel or treat slices as independent repetitions. No default change.
 
+`jg100ba-live1` repeated the same 100k comparison in reverse order.
+`joint_guard` ran first (1,863.564 s, **53.66 tasks/s**), then stock
+(2,067.855 s, **48.36 tasks/s**), a 10.96% throughput gain. `jg100ba-proof1`
+verified the same per-task signature, 344 groups, 300,000 stored poses,
+204,467,451,175 evaluations and zero failures for each arm. Across AB and
+BA, pooled throughput was **47.33 → 53.60 tasks/s** (+13.26%), or 21.13 →
+18.66 ms/task amortized. Both candidate runs exceeded 50; neither reached
+55. The mean candidate wall would have to fall another 47.36 s to reach 55.
+
+`jg-regime2` / `scale-bands2`: BA mean kernel event intervals fell 151.33 →
+134.73 ms (−10.97%), lower in all ten manifest slices. The 26,386 tasks
+with ≥8 torsions showed −8.66% in AB and −11.16% in BA, versus −8.01%
+and −10.88% for the other tasks. Unlike AB, BA intent sync was 2.81%
+slower per call and D2H intervals fell 16.03%. Median SM clocks in BA
+were 1,987 MHz stock and 2,025 MHz candidate. These are two pairs on a
+repeated roster, not independent panels or a kernel-only speedup. Worker
+overlap was not established for BA. Keep the default kernel unchanged.
+
 `half-live1` / `half-proof1`: **reject the additional midpoint check**.
 After the `tight-live1` pre-pair test, check at half the tiles (rounded up)
 for 97–1024 pairs. The 1k diagnostic matched the reference and counted
