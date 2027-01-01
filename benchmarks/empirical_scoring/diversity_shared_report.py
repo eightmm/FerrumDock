@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import diversity_shared as shared
 from diversity_audit import paired_cost
-from diversity_batch_report import check_batch,signature
+from diversity_batch_report import check_run_batches,signature
 from diversity_screen import ranked_rows
 from ensemble64 import EFFORT,require,symmetry,tasks
 from conf33 import read,save,sha
@@ -26,7 +26,7 @@ def replay(directory,plan,permutations):
             'warmup drift')
     m = read(directory/'all/batch_manifest.json')
     width = int(plan['flags'][plan['flags'].index('--max-inflight')+1])
-    check_batch(m,ids,width,16,None)
+    check_run_batches(directory,m,ids,width,16,None)
     require(m['grid_cache']['misses']==1 and m['grid_cache']['hits']==len(ids)-1,'unexpected grid churn')
     snapshots,ranked,ptx = {},[],set()
     effort = dict.fromkeys(EFFORT,0)

@@ -27,12 +27,30 @@ def check_batch(m,expected,width,streams,overlap):
             cfg['max_inflight']==width and cfg['resident_stream_limit']==streams and
             cfg.get('verify_overlap')==overlap and cfg.get('verify_overlap_receptors')==(4 if overlap else None),
             'execution configuration drift')
-    require([r['task_id'] for r in m['tasks']]==expected and all(r['status']=='completed' and r['attempts']==1
+    batches = m.get('batches')
+    require(isinstance(batches,dict) and 'workspace_oom_splits' in batches,'incomplete or retried batch')
+    splits = batches['workspace_oom_splits']
+    retries = batches.get('workspace_oom_exact_retries',0)
+    grid_retries = batches.get('grid_oom_exact_retries',0)
+    drain = m.get('scheduler_drain_max')
+    fields = {'unfinished','running_batches','occupied_slots','grid_pins','pending_loads','work_bytes'}
+    failures = m['grid_cache'].get('build_failures')
+    require(isinstance(drain,dict) and set(drain)==fields and
+            all(type(v) is int and v==0 for v in drain.values()) and
+            type(failures) is int and failures==0,'incomplete drain or failed grid build')
+    require([r['task_id'] for r in m['tasks']]==expected and all(r['status']=='completed' and
+            type(r['attempts']) is int and r['attempts']==1
             for r in m['tasks']) and m['accounting']['completed']==len(expected) and
-            m['accounting']['pipeline_drained'] and m['accounting']['credits_released'] and
-            m['scheduler_drain_samples']>0 and not any(m['scheduler_drain_max'].values()) and
-            m['batches']['workspace_oom_splits']==0 and
-            m['batches'].get('workspace_oom_exact_retries',0)==0,'incomplete or retried batch')
+            m['accounting']['pipeline_drained'] is True and m['accounting']['credits_released'] is True and
+            type(m['scheduler_drain_samples']) is int and m['scheduler_drain_samples']>0 and
+            type(splits) is int and splits==0 and
+            type(retries) is int and retries==0 and
+            type(grid_retries) is int and grid_retries==0,'incomplete or retried batch')
+
+
+def check_run_batches(directory,measured,expected,width,streams,overlap):
+    check_batch(read(directory/'warm/batch_manifest.json'),expected[:5],width,streams,overlap)
+    check_batch(measured,expected,width,streams,overlap)
 
 
 def report(local,root,binary,raw,digest,out,mode):
@@ -78,7 +96,8 @@ def report(local,root,binary,raw,digest,out,mode):
         require(read(d/'warm.json')['tasks']==items[:5] and warm['plan']==sha(d/'plan.json') and
                 warm['hashes']=={k:[sha(d/'warm/tasks'/k/f) for f in ('manifest.json','empirical_pool.json')]
                                  for k in expected[:5]},'warm-up drift')
-        check_batch(m,expected,32 if is_pack or arm=='B' else 5,32 if is_pack else 16,16 if is_pack and arm=='B' else None)
+        check_run_batches(d,m,expected,32 if is_pack or arm=='B' else 5,32 if is_pack else 16,
+                          16 if is_pack and arm=='B' else None)
         winners = {}
         def observe(t,s,a,pool,perms,chosen):
             winners[t,s] = [(p[3],p[4]) for p in fill(pool,np.asarray(perms))]

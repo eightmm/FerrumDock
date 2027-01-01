@@ -48,18 +48,55 @@ class DiversityBatchTests(unittest.TestCase):
                       max_inflight=32,resident_stream_limit=32,verify_overlap=16,verify_overlap_receptors=4),
                       tasks=[dict(task_id='t',status='completed',attempts=1)],
                       accounting=dict(completed=1,pipeline_drained=True,credits_released=True),
-                      scheduler_drain_samples=1,scheduler_drain_max=dict(grid_pins=0),batches=dict(workspace_oom_splits=0))
+                      scheduler_drain_samples=1,grid_cache=dict(build_failures=0),
+                      scheduler_drain_max=dict(unfinished=0,running_batches=0,occupied_slots=0,
+                                               grid_pins=0,pending_loads=0,work_bytes=0),
+                      batches=dict(workspace_oom_splits=0))
         def check(m):
             report.check_batch(m,['t'],32,32,16)
         check(sample)
+        for drain in ({},dict(grid_pins=0),dict(sample['scheduler_drain_max'],grid_pins=False)):
+            with self.subTest(drain=drain), self.assertRaises(ValueError):
+                check(dict(sample,scheduler_drain_max=drain))
+        with self.assertRaises(ValueError):
+            check(dict(sample,grid_cache=dict(build_failures=1)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'warm').mkdir()
+            path = root/'warm/batch_manifest.json'
+            path.write_text(json.dumps(sample))
+            report.check_run_batches(root,sample,['t'],32,32,16)
+            bad_warm = dict(sample,batches=dict(workspace_oom_splits=0,grid_oom_exact_retries=1))
+            path.write_text(json.dumps(bad_warm))
+            with self.assertRaises(ValueError):
+                report.check_run_batches(root,sample,['t'],32,32,16)
+        explicit = copy.deepcopy(sample)
+        explicit['batches'].update(workspace_oom_exact_retries=0,grid_oom_exact_retries=0)
+        check(explicit)
         for field,k,value in [('configuration','max_inflight',5),('configuration','verify_overlap',8),
                                ('scheduler_drain_max','grid_pins',1),('accounting','credits_released',False),
                                ('batches','workspace_oom_splits',1),
-                               ('batches','workspace_oom_exact_retries',1)]:
+                               ('batches','workspace_oom_exact_retries',1),
+                               ('batches','grid_oom_exact_retries',1)]:
             bad = copy.deepcopy(sample)
             bad[field][k] = value
             with self.assertRaises(ValueError):
                 check(bad)
+        for key in ('workspace_oom_splits','workspace_oom_exact_retries','grid_oom_exact_retries'):
+            for value in (None,False,True,-1,0.0,'0'):
+                bad = copy.deepcopy(sample)
+                bad['batches'][key] = value
+                with self.assertRaises(ValueError):
+                    check(bad)
+        for missing_batches in (None,{}):
+            bad = copy.deepcopy(sample)
+            bad['batches'] = missing_batches
+            with self.assertRaises(ValueError):
+                check(bad)
+        bad = copy.deepcopy(sample)
+        del bad['batches']
+        with self.assertRaises(ValueError):
+            check(bad)
         sample['tasks'][0]['attempts'] = 2
         with self.assertRaises(ValueError):
             check(sample)

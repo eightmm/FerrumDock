@@ -384,6 +384,15 @@ prepared serial/stereo mapping and timing are qualified end to end.
 
 ## CH59–61: high-throughput admission with diverse2 (2026-12-29)
 
+2027-01-01 replay check: validate the five-task warm-up and measured
+batch separately. Both must show all six zero scheduler drain counters,
+released credits, no failed grid build, one attempt per completed task
+and no workspace split, workspace retry or grid retry. Absent optional
+retry counters mean zero. The archived `pack1`, `pack2`, `run1` and
+`scale1` passed this batch check (62 warm-ups, 310 warm task rows and
+9,088 measured task rows, including repeats). This is an offline check,
+not a new throughput or accuracy result.
+
 The original `--max-inflight 5` cuts through each eight-stream group.
 `diversity_screen.py` now drives the existing resident CUDA path with a
 choice of 5 or 32 credits. No change to the production preset. Keep eight

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import numpy as np
 import diversity_batch as batch
-from diversity_batch_report import signature,check_batch
+from diversity_batch_report import signature,check_run_batches
 from diversity_fill import fill
 from conf33 import launch,read,save,sha
 from ensemble64 import require,tasks,validated_trials,SEEDS
@@ -36,7 +36,7 @@ def run(local,root,binary,out,width,replay,digest,against):
         print('seal',digest,flush=True)
     require(digest==sha(raw/'all.seal.json'),'untrusted raw input')
     m = read(raw/'all/batch_manifest.json')
-    check_batch(m,ids,width,16,None)
+    check_run_batches(raw,m,ids,width,16,None)
     index = []
     def observe(t,s,a,pool,perms,chosen):
         index.extend(ranked_rows(t,s,pool,perms))
