@@ -795,6 +795,18 @@ paired −0.36% (descriptive block bootstrap 95% −2.69% to +1.33%, 4/10
 wins). The pointer-transfer regression still proves copies were removed;
 this does not establish an end-to-end gain or justify scaling to 100k.
 
+`shortwait-live1` kept the same PTX and selection/effort checks but chose
+an estimated shorter pending chunk when otherwise blocking, outside
+queue drain; the first round includes its configured init cap. Ready
+polling and existing dynamic-slot behavior were unchanged. Across 26 DBs,
+20,320 stored-task signatures matched. The 1k median paired gain was
++7.83% (6/10 wins, descriptive block interval −0.08% to +16.82%); pairs
+ranged −22.20% to +20.09%. Candidate SM clock was higher in 9/10 pairs,
+with whole-device per-run median VRAM spanning 39,587–75,228 MiB. That
+usage is not this process's allocation or proof of another kernel's
+execution. The new selection marker fired in every B arm. Timing is
+inconclusive under these conditions; retain FIFO as the default.
+
 `invh2-live1` (host `883807d1`, RTX PRO 6000 Blackwell Max-Q) moved
 only the gradient scale reciprocal into the OPT00 evaluator's atom-loop
 preheader. All three coordinate divisions stayed rounded divisions. The
@@ -817,6 +829,19 @@ all three variants on sm_75, sm_89 and sm_120. On sm_120 the baseline
 compiler reports, not measured traffic. None passed the no-increase gate;
 no device timing or product change. Evidence: `hshuffle-audit1` and
 `hshuffle-audit2`.
+
+The pair metadata probes cache two contact predicates and both atom-radius
+bit patterns per pair and per chunk in the two unused `joint_guard`
+staging planes, retaining the stock three-plane allocation. `pairmeta`
+and `metafuse` increased spills on sm_75/89; `metadisc` interleaves the
+metadata words and passed the static resource comparison on sm_75/89/120.
+Host bit-packing and chain span checks passed. On Blackwell, the
+`metadisc-live1` edge and fixture suites matched state and effort; the
+summed single-stream kernel time for the four fixtures was
+965.59 → 1013.13 ms, median paired **+6.03%** (3/10 faster; descriptive
+block interval −19.78% to +7.55%). Whole-device median VRAM use was about
+74,750 MiB during these runs; this is not a dedicated-device timing.
+No throughput speedup shown. `metadisc-proof1`; no bundled PTX change.
 
 `pre1-live1` tested a standalone early pair rejection probe on four fixtures.
 Kernel median 497.14 → 476.11 ms, paired −4.20% [−4.33, −4.17], 10/10
