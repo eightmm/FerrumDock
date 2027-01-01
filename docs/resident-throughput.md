@@ -121,6 +121,36 @@ amortized); paired +12.97% [12.12, 13.64], 10/10 wins. Snapshot wait fell
 11.80%. SM clocks were higher on B in all ten pairs. This is a separate
 comparison to stock, not evidence that it beats the other compounds.
 
+`widebase1-scale1` followed the same protocol and matched all 20,320
+records. Median 46.13 → 51.96 tasks/s (21.68 → 19.25 ms/task amortized),
+paired +12.80% [12.20, 13.23], 10/10 wins. Snapshot wait −19.06%,
+selection +0.80%, mean concurrent kernel intervals −13.28%. The candidate
+again had higher SM clocks in all pairs. The matching rounded rate for
+`bound_cold` does not establish equivalence. Separately, `triple1-live1`
+(`wide_both`) reduced four-fixture kernel time 496.58 → 436.39 ms, paired
+−12.16% [−12.25, −11.93], 10/10 wins. Still short of 15%.
+
+`inline-jan-live1` / `inline-jan-proof1` compared an explicit output worker
+and 20-thread budget with inline publication and a two-thread budget. Both
+used the same `83914918` binary, affinity, ordered depth 8 and separate DB
+roots. This changes two settings. At 1k × 20, 45.87 → 46.35 tasks/s
+(21.80 → 21.58 ms/task amortized), paired +0.90% [0.46, 1.76], 9/10 wins.
+Median journal commit and checkpoint sync counts fell from 250 to 130.5;
+observe count remained 130.5. Writer acknowledgement time fell 50.10%
+and DB append time 90.46%, but snapshot wait rose 11.06%. Stored results
+and effort matched across 20,832 task records (22 separate 32-task warmups,
+two 64-task pilots and 20 measured runs). The large differences in overlapping
+stages were not wall savings of the same magnitude. No change to automatic
+worker selection.
+
+`db-lock-live1`, separate diagnostic build, timed acquisition of the result
+DB mutex without changing its scope. All three 1k runs matched the reference
+(2,044,349,731 evaluations and 3,000 stored poses per run). Append lock
+acquisition accounted for 88.52–89.79% of append time, median 2.88% of wall
+on the writer thread. Seal lock acquisition totaled 0.07–6.31 ms per run.
+These timings overlap other work. They do not justify unlocking around
+checkpoint synchronization or delaying ready commits.
+
 `recovery-timing2` linked the 60 measured `full_exp`, `rankstep` and
 `cold_diag` runs to finalized batch manifest digests. Across the six arm medians, intent sync took 5.06–5.22
 ms/task on the verification worker, but the owner's verification wait was
@@ -192,6 +222,21 @@ candidates observed. Only candidate IDs changed in the three pose metadata
 records, but all three artifact digests changed. `wave-diff1` retained the
 failure. Not physical memory exhaustion or evidence that retry caused it.
 
+`wave-ordered-live1` **failed the harness assertion before injection**.
+The ordered non-ragged resident CLI routes through continuous dispatch,
+not the instrumented wave allocator. `wave-route1` checked the successful
+control: 96 single-task launches, 96 completed rows, 288 poses, 196,240,974
+evaluations, zero wave allocator hits. Ordered suffix injection: **not run**.
+This does not clear the atomic discrepancy or test the continuous retry.
+
+`grid-green-live2` (private host allocation injection, `grid-green-proof3`)
+checked four receptors and 64 tasks, depth 8. A single injected CUDA
+allocation error 2 on the second regular grid load triggered one retry.
+Both control and retry matched 131,062,826 evaluations and 192 stored poses.
+Failing the retry too left 16 failures on that receptor, 48 successful tasks
+and 98,179,276 evaluations. All three runs had 64 journal attempts. No
+physical exhaustion or active-stream drain is inferred from this check.
+
 `recovery-jan-cpu1`, clean `01ec7f71` (CLI `65ad644b…`), ran
 `recovery_wave.py` with `--backend cpu --count 768 --multi-overlap
 --negative-probes --require-drain --require-wave-history`. Clean, SIGKILL
@@ -229,6 +274,14 @@ Selection fell from 4.614 to 4.388 ms/task (paired median −7.95%), but
 throughput was 45.21 vs 45.25/s (paired −0.18%, block interval −1.81 to
 +2.58%, 5/10 wins). RSS rose from 220.09 to 260.65 MiB and the retained
 buffers were not charged to the host budget. Rejected.
+
+`longdim-live1` checked stock, `joint_guard`, `full_exp` and `cold_diag`
+on synthetic geometry with 63–256 dimensions and 0/33/1023/1024/1025 pairs.
+Explicit staged Warp4 ordered launches, ordinary and compact workspace,
+five chains and four reinitialized cases (one repeat): 2,560 rows including
+controls, zero effort or per-chain hash differences (28 state fields and
+both poses) against matching stock. This is neither a physical-ligand
+benchmark nor evidence that every optimizer branch ran.
 
 `split64-jan1` checked the isolated ordered launch with stock, radial replay
 and radial plus the pre-pair guard, in ABCCBA order. Four fixtures × 64 seeds
@@ -305,6 +358,16 @@ The two earlier radial comparisons also had faster syncs in the candidate
 arm, including in reverse order. These are overlapping timers, not costs
 to subtract from wall. Do not attribute the 290.53 s difference solely to
 the kernel or treat slices as independent repetitions. No default change.
+
+`half-live1` / `half-proof1`: **reject the additional midpoint check**.
+After the `tight-live1` pre-pair test, check at half the tiles (rounded up)
+for 97–1024 pairs. The 1k diagnostic matched the reference and counted
+58,748,978 additional rejects in 1,276,983,391 nominal eligible trials
+across 835 tasks. The implied 260,344,735 saved suffix tiles are 1.56% of
+all nominal visits or 2.10% of remaining visits. This misses both pilot
+criteria (at least 5% of all tiles, at most 15 checks per reject; observed
+21.74). No pair work was actually skipped; this is not a timed speedup or
+a proof about nonfinite inputs. The 64-task check is a prefix, not a holdout.
 
 `tight-live1` evaluated a **different**, default-coefficient-only bound
 without skipping any pair calculation. On 1k tasks, 490,687,510 of
