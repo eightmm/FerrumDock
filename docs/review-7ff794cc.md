@@ -98,7 +98,18 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   The replay checked serialized outputs, per-chain call counts, and the
   engine work counters. Trial logs carry the incumbent energy, not the
   new trial's post-solve energy; the Hunt/Save logs check solve endpoints.
-  This is not an audit of each local-search evaluation or a blind panel.
+  The 125-target complement later completed and passed independent replay
+  (`dense139-rest-proof2`). The first complement attempt had an affinity
+  of six CPUs while its Rust grid setting required eight: all 125 C++ arms
+  completed, all 125 Rust arms refused before search. The logs were retained;
+  the Rust-only rerun used a ten-CPU affinity with unchanged search and grid
+  flags. The verified union (`dense139-full-proof1`) covered **139 targets,
+  1,112 chains, 25,415,880 proposals and 51,233,962 outer events**. It matched
+  both archived serialized outputs and 1,237,801,853 evaluations per
+  engine, with maximum equivalent-pose delta 1.4211e-14. The 60 targets
+  with eight or more active torsions accounted for 27,371,263 events.
+  This is not an audit of each local-search evaluation or gradient, blind
+  accuracy, or CUDA parity.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.

@@ -372,8 +372,10 @@ payload are unchanged; reopened journals still retain the exact bytes.
 In `journal-live-memory3`, a CPU-only same-binary probe applied identical
 300,002 frames from a sealed 100k journal in ten crossover pairs (plus
 warmup). Retained raw bytes fell from 91,239,639 to zero; median GNU time
-peak RSS fell from 146.80 to 58.18 MiB in the isolated state loop. This is
-not measured screening RSS, restart RSS, or an end-to-end speedup.
+peak RSS fell from 146.80 to 58.18 MiB in the isolated state loop. Median
+state-loop time fell from 2,031.31 to 1,965.77 ms; it excludes real journal
+writes and syncs. This is not measured screening RSS, restart RSS, or an
+end-to-end speedup.
 `db-elide-recovery1` exercised ordered CUDA clean/SIGKILL/EFBIG paths,
 768 tasks, 2,304 poses and 1,570,290,558 evaluations per arm. All logical
 outputs matched each other and the prior CUDA control, with an independent
@@ -382,7 +384,9 @@ selected the CPU baseline and failed; the corrected replay used the same
 raw GPU runs. No physical OOM, ENOSPC or power-loss claim.
 
 `db-elide-soak1` then repeated the fixed ordered 100k × 24-proposal lane
-with the journal elision and the same bundled PTX. All 100,000 per-ID
+with `d65ff1e4` plus the journal elision (`11ce140e` production code)
+against `57464d0f`, with the same bundled PTX. The intervening revisions before
+the elision did not change host/device crate sources or lockfiles. All 100,000 per-ID
 logical signatures matched the earlier 24-proposal soak, with 300,000 poses
 and 318,736,783,048 evaluations per build. GNU time peak RSS was
 620.46 → 530.48 MiB (−14.50%), and last-decile median RSS was
@@ -391,7 +395,14 @@ pair: 3,804.488 → 4,304.549 s, **26.285 → 23.231 tasks/s** (−11.62%).
 Device and CPU were shared, and summed overlapping kernel event time
 also increased 4.81% despite byte-identical PTX. The RSS reduction was
 observed; runtime causality and a speed non-regression are not established.
-Neither case is part of the 15-proposal throughput gate.
+Neither case is part of the 15-proposal throughput gate. The follow-up
+`db-elide-times-live1` at 1k, still 24 proposals, verified identical
+3,186,786,011 evaluations and 3,000 poses per arm. Pooled throughput was
+17.920 → 18.125 tasks/s (55.803 → 55.172 amortized ms/task); paired median
++0.49% [−1.20%, +5.56%], five wins of ten across five crossover blocks.
+Other compute contexts remained present. This does not reproduce a large
+constant loss at 1k or establish non-regression at 100k. Keep the observed
+100k timing in the record; repeat on an exclusive device before attributing it.
 
 `grid-idle-live2` injected an allocation code 2 before the third regular
 receptor-grid allocation. The exact retry kept the held load reservation,
@@ -1304,6 +1315,24 @@ fails the 2% perturbation target, not a causal collector-cost estimate.
 Do not turn these shared-device traces into a host-vs-kernel tuning verdict.
 The first offline report passed a string to a path-only hash helper; the
 corrected report used the original device captures.
+
+The fixed 100k topology census, `torsion-bin-census2`, found that a private
+ready-joint packer could shorten forward torsion rounds on 6,856 ligands
+without worsening the count on this roster. Evaluation-weighted structural
+round counts fell 2.35% overall and 4.62% on the 26,386 ligands with at least
+eight active torsions. Backward projection and ragged MC are not accelerated
+by this schedule. `torsion-mask-live3` used the same private host binary and
+stock PTX; 32 Top-3 and 256 Top-9 cases matched stored artifacts and work.
+The 256 roster deliberately enriched cases with fewer rounds (192/256)
+and both B runs applied exactly 192 substitutions. Pooled rates were
+18.11 → 18.69 tasks/s in two pairs; not a representative throughput result.
+The earlier Top-9 control completed, but the original Top-3-only reader
+rejected it; the rerun used the checked nine-mode reader.
+`torsion-snapshot-live1` then compared 1,920 chain records across four fresh
+processes with eight synthetic shapes, 1/9 chains and init/1/3-proposal
+checkpoints. Current/best pose and chain-state digests and work matched,
+including packed and serial fallback shapes. This is not a full numerical
+trajectory or performance qualification. No production schedule change.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU

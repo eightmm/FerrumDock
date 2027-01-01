@@ -195,6 +195,13 @@ CPU doctor did not probe the mounted driver. This is a same-host numerical
 pair smoke, not full scientific or operational conformance, minimum OS/device
 qualification, second-host reproducibility, or authorization to publish.
 
+`portable-device4` at `011e798a` built two byte-identical locked/offline
+6,285,450-byte archives on the same host (`c05e2f766615a10173d8aa40d0bac5cbc28c9a5fc2f1271c5fcec35caaa68219`).
+Both passed driver-free smoke and contained the same device lock and 20 exact
+external package entries bound to the bundled kernel manifest. The build was
+untracked-only dirty (`dirty=true`, `tracked_modified=false`), not a clean
+build, a second-host check, or closure of any licensing blocker.
+
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared
 3ptb reference checks and adds a stripped executable, build provenance,
