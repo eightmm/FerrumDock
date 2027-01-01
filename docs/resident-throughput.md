@@ -1191,6 +1191,16 @@ paired with a changed map. The original negative-control driver stopped
 on a duplicate serial lookup (`KeyError` rather than `AssertionError`);
 the replay explicitly checked that error and case. No DB was rewritten.
 
+For the ordered scale workload only, `fd-dock-run-v1` manifests must
+also declare `code_build.evaluation_mode=grid`. Every stored TSV rank
+must report `grid` and `opt00`, consistent with the build, configuration
+and any per-pose declarations. Direct refinement is not part of this
+control. Legacy summaries without the schema marker or `code_build` may
+omit policy columns, but any declared policy is still checked. This
+checks record consistency, not which instructions ran on the device.
+`policy150-1` replayed the same 150 measured databases (1,320,000 rows)
+through these checks offline. Warmups were not included in this replay.
+
 ### Fresh screens versus recovery evidence
 
 `verify_scale.py` rejects nonzero workspace split, workspace exact-retry

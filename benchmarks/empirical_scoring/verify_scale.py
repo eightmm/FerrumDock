@@ -171,11 +171,18 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
             m['cuda_execution']['ptx_sha256'] == kernel and build['executable_sha256'] == binary,
             f'{key}: execution identity')
     cuda = m['cuda_execution']
+    # Full dock manifests declare the grid policy independently of scores.tsv.
+    # Legacy summaries without either marker may omit the TSV policy fields.
+    full = 'code_build' in m or m.get('schema_version') == 'fd-dock-run-v1'
+    if full:
+        require(isinstance(m.get('code_build'), dict) and m['code_build'].get('evaluation_mode') == 'grid',
+                f'{key}: expected unrefined grid evaluation')
     require(cuda['device_ordinal'] == 0 and cuda['ptx_source'] == 'rust-bundled' and
             cuda['kernel_mapping'] == c['cuda_mapping'] == mapping and
             c['optimizer'] == 'opt00' and c['search_execution'] == 'resident-mc' and
             c.get('search_strategy') == 'mc-chains@1' and c.get('init_sampler', 'random') == 'random' and
             c.get('search_evaluation_budget') is None and
+            c.get('refine_direct', 'none') == m['objective'].get('refine_direct', 'none') == 'none' and
             m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
     require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, steps, 128)
             and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 1024 * steps
@@ -203,6 +210,10 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
         require(None not in score and None not in score.values() and
                 all(type(pose.get(k)) is int and pose[k] >= 0 and score[k] == str(pose[k]) for k in ids)
                 and pose['rank'] == i, f'{key}: mismatched mode {i}')
+        for field, expected in (('evaluation_mode', 'grid'), ('optimizer', c['optimizer'])):
+            if full or field in score or field in pose:
+                require(score.get(field) == pose.get(field, expected) == expected,
+                        f'{key}: mismatched mode {i} {field}')
         if 'feasible' in pose or 'feasible' in score:
             require(type(pose.get('feasible')) is bool and
                     score.get('feasible') == str(pose['feasible']).lower(),

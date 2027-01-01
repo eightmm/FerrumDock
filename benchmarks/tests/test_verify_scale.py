@@ -255,6 +255,54 @@ class VerifyScaleWorkspace(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify_scale.validate(row, dict(seed=7), 'binary', 'ptx')
 
+    def test_scale_policy_in_rehashed_scores(self):
+        def check(mapping=ORDERED, *, columns=('evaluation_mode', 'optimizer'),
+                  change=None, build_mode='grid', section=None, legacy=False):
+            row = result_row(mapping)
+            manifest = json.loads(row['manifest_json'])
+            if not legacy:
+                manifest['schema_version'] = 'fd-dock-run-v1'
+                if build_mode is not None:
+                    manifest['code_build'] = dict(evaluation_mode=build_mode)
+            if section:
+                manifest[section]['refine_direct'] = 'rescore'
+            lines = row['scores_tsv'].splitlines()
+            for rank, line in enumerate(lines):
+                values = dict(evaluation_mode='grid', optimizer='opt00')
+                if change and rank == change[0]:
+                    _, side, key, value = change
+                    if side == 'pose':
+                        manifest['poses'][rank - 1][key] = value
+                    else:
+                        values[key] = value
+                lines[rank] = '\t'.join([line, *(values[k] if rank else k for k in columns)])
+            row['scores_tsv'] = '\n'.join(lines) + '\n'
+            data = row['scores_tsv'].encode()
+            manifest['artifacts'][2].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            row['manifest_json'] = json.dumps(manifest)
+            verify_scale.validate(row, dict(seed=7), 'binary', 'ptx',
+                                  expect_staged_opt00_workspace=mapping == STAGED)
+
+        for mapping in (ORDERED, STAGED):
+            check(mapping)
+        for columns in ((), ('optimizer',), ('evaluation_mode',)):
+            with self.subTest(columns=columns), self.assertRaises(ValueError):
+                check(columns=columns)
+        for key, bad in [('optimizer', 'opt01'), ('evaluation_mode', 'direct')]:
+            for side in ('pose', 'tsv'):
+                for rank, value in enumerate((bad, '', bad.upper()), 1):
+                    with self.subTest(side=side, key=key, rank=rank), self.assertRaises(ValueError):
+                        check(change=(rank, side, key, value))
+        for section in ('configuration', 'objective'):
+            with self.subTest(section=section), self.assertRaises(ValueError):
+                check(section=section)
+        for mode in ('grid+direct-rescore', None):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                check(build_mode=mode)
+        check(legacy=True, columns=('optimizer',))
+        with self.assertRaises(ValueError):
+            check(legacy=True, change=(2, 'tsv', 'optimizer', 'opt01'))
+
     def test_row_mappings_and_scientific_checks(self):
         args = (dict(seed=7), 'binary', 'ptx', 15)
         verify_scale.validate(result_row(ORDERED), *args)
