@@ -1074,6 +1074,53 @@ rows matched. Chunk ingress time fell −8.11% paired, but throughput was
 owner snapshot wait +3.53%. The scalar timing is not coordinate or docking
 speed; the CPU interval overlaps execution. No default change.
 
+Two same-binary `wide_base` scheduling pilots did not improve throughput.
+`locality-live1` grouped receptors inside each fixed 32-job input segment,
+preserving all task identities, receptor assignments, seeds and per-ID
+outputs/work (20,064 rows). Input grid-key switches fell 999 → 127 at 1k;
+owner wait fell −10.25%, but wall throughput went 50.45 → 50.02 tasks/s
+(paired −0.97%; 2/10 faster). This changes external manifest order, not the
+product scheduler. `affinity-live1` interleaved the full allowed CPU mask,
+four distinct P cores and four distinct E cores at the same explicit four
+CPU threads, matching 36,000 rows. Throughput medians were 50.44/50.29/49.68
+and paired changes versus the full mask were −0.36%/−2.22%. Neither
+justifies changing order or affinity defaults.
+
+`wide-grid-live1` compared deferred grid gradients against `wide_base`
+directly. It kept 128 registers without increasing spills on sm_75/89/120,
+matched 1,280 synthetic boundary rows plus the four-fixture chain/effort
+checks, but increased paired single-stream kernel time by 2.27% (0/10
+faster). The interior-box shortcut and pair nonzero-predicate simplification
+both increased spills on the static gate and did not run. Source-extracted
+host oracles checked 210,912 non-cubic, multi-channel grid cases and
+203,375 pair cases, with intentional offset, face, nonfinite-energy and
+subnormal-predicate errors rejected. They do not establish GPU/JIT arithmetic.
+
+On prepared PB2 inputs outside the four-receptor speed roster, the three
+private kernels matched all 2,934 task occurrences and 26,406 published
+modes (163 audited strict/full identity-resolved targets × three seeds ×
+two repeats × three images). Per run, 489/489 completed with nine modes
+and 993,900,611 reported evaluations, including 252 cases with active
+rotors ≥8 and nine with more than 64 atoms. A separate `pb2-stock-bridge1`
+ordered run using the bundled PTX and the same Rust host revision matched
+this result signature for all 489 IDs. These are byte/record/effort checks
+on an exposed panel, not crystal scoring, a blind accuracy claim, or
+bitwise parity with the default atomic mapping. On `f97cb126`, the separate
+product single-device CUDA lane counted 299 tests passed with no failures;
+two-device checks were excluded and prior atomic nondeterminism remains open.
+
+`typed-pair-live1` lowered only the dedicated OPT00 forward pair coordinate
+loads to shared vector loads when ≤64 atoms; larger inputs retained generic
+loads. All other PTX functions were unchanged. Registers, stack and spill
+loads were unchanged on sm_75/89/120; sm_120 spill stores increased by 4 B
+and disassembly contained two `LDS.128`. The four-fixture chain/effort
+checks and 1,280 boundary rows matched. Paired kernel time was −1.46%
+[−3.55%, +7.72%], 6/10 faster, with marginal medians of 736.49/766.56 ms
+and 82,153–82,730 MiB of whole-device usage on a shared GPU. This is
+inconclusive and not a throughput improvement; no bundle change. Hoisting
+shared-address conversion outside the pair loop increased sm_120 entry
+stack/spill stores/spill loads by 8/12/32 B versus `wide_base`; it was not run.
+
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
 census used the exact checked fixture pair tables. Pull steps fell well
