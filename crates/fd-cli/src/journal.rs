@@ -509,13 +509,20 @@ pub(super) struct Terminal {
     artifacts: Vec<Artifact>,
 }
 
-// A DB commit is validated eagerly, but its per-field JSON allocations
-// are only needed again for recovery. Keep the exact event bytes, not a
-// reserialization (which could change number types or escaped strings).
 #[derive(Clone)]
 enum TerminalRecord {
     Parsed(Object),
+    // Recovery needs the exact event bytes, not a reserialization.
     Database(Box<str>),
+    // The live invocation already owns its task record; the journal owns
+    // the durable copy. Do not retain a second in-memory copy of the JSON.
+    AppendedDatabase,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Replay,
+    Append,
 }
 
 impl Terminal {
@@ -524,6 +531,9 @@ impl Terminal {
             TerminalRecord::Parsed(record) => Ok(Cow::Borrowed(record)),
             TerminalRecord::Database(raw) => {
                 Ok(Cow::Owned(Object::parse(raw)?.take_object("record")?))
+            }
+            TerminalRecord::AppendedDatabase => {
+                Err("live database terminal record is only readable after journal replay".into())
             }
         }
     }
@@ -614,7 +624,7 @@ impl State {
         })
     }
 
-    fn apply(&mut self, raw: &str, event_digest: Digest256) -> Result<()> {
+    fn apply(&mut self, raw: &str, event_digest: Digest256, origin: Origin) -> Result<()> {
         let mut event = Object::parse(raw)?;
         if self.finalized.is_some() {
             return Err("event follows finalized journal".into());
@@ -701,10 +711,10 @@ impl State {
                         id: entry.id.clone(),
                         attempt,
                         completed: record.string("status")? == "completed",
-                        record: if db_commit {
-                            TerminalRecord::Database(raw.into())
-                        } else {
-                            TerminalRecord::Parsed(record)
+                        record: match (db_commit, origin) {
+                            (true, Origin::Replay) => TerminalRecord::Database(raw.into()),
+                            (true, Origin::Append) => TerminalRecord::AppendedDatabase,
+                            (false, _) => TerminalRecord::Parsed(record),
                         },
                         seal_digest: event_digest,
                         artifacts: Artifact::decode_list(&event, &names)?,
@@ -815,9 +825,12 @@ fn parse_event(line: &str, sequence: u64, previous: Digest256) -> Result<(&str, 
 
 fn frame(event: &str, sequence: u64, previous: Digest256) -> (String, Digest256) {
     let digest = sha256(format!("{previous}:{sequence}:{event}").as_bytes());
-    (format!(
-        "{{\"previous_sha256\":\"{previous}\",\"sequence\":{sequence},\"sha256\":\"{digest}\",\"event\":{event}}}\n"
-    ), digest)
+    (
+        format!(
+            "{{\"previous_sha256\":\"{previous}\",\"sequence\":{sequence},\"sha256\":\"{digest}\",\"event\":{event}}}\n"
+        ),
+        digest,
+    )
 }
 
 pub(super) struct Journal {
@@ -869,7 +882,9 @@ impl Journal {
             let (event, digest) =
                 parse_event(text, sequence, head).map_err(|e| fs_error(&path, e))?;
             if let Some(state) = &mut state {
-                state.apply(event, digest).map_err(|e| fs_error(&path, e))?;
+                state
+                    .apply(event, digest, Origin::Replay)
+                    .map_err(|e| fs_error(&path, e))?;
             } else {
                 let header = Object::parse(event).map_err(|e| fs_error(&path, e))?;
                 state = Some(State::new(&header).map_err(|e| fs_error(&path, e))?);
@@ -898,6 +913,18 @@ impl Journal {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn poison(&mut self) {
         self.broken = true;
+    }
+
+    // Test only: read the committed payload back without releasing the
+    // existing exclusion or giving the replay a writable handle.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn replay_for_test(&self) -> Result<Self> {
+        let lock = self._lock.try_clone().map_err(|e| e.to_string())?;
+        let disk = Self::load(&self.root, lock, false)?;
+        if (disk.head, disk.sequence, disk.bytes) != (self.head, self.sequence, self.bytes) {
+            return Err("journal replay differs from the live prefix".into());
+        }
+        Ok(disk)
     }
 
     pub(super) fn retry_source(root: &Path, plan: &Plan) -> Result<Self> {
@@ -1134,7 +1161,7 @@ impl Journal {
             if line.len() as u64 > LIMIT {
                 return Err("screen journal event exceeds size limit".into());
             }
-            self.state.apply(&raw, digest)?;
+            self.state.apply(&raw, digest, Origin::Append)?;
             self.file
                 .write_all(line.as_bytes())
                 .map_err(|e| fs_error(&self.root.join(JOURNAL), e))?;
@@ -1827,17 +1854,43 @@ mod tests {
                     .map(|s| s.count),
                 (!before).then_some(1)
             );
-            drop(j);
+            let terminal = j.terminal(0).unwrap();
+            assert!(matches!(terminal.record, TerminalRecord::AppendedDatabase));
+            assert!(!terminal.completed);
+            assert!(terminal.record().is_err());
+            let seal = terminal.seal_digest;
             let file = tmp.0.join(JOURNAL);
             let text = fs::read_to_string(&file).unwrap();
             assert_eq!(text.matches(r#""kind":"db_commit""#).count(), 2);
+            if before {
+                let error = j
+                    .commit_db_group(std::iter::once((1, "b", 1, records[1].as_str(), work)))
+                    .unwrap_err();
+                assert!(error.contains("before_db_commit_sync"));
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+            }
+            drop(j);
+            if point.is_none() {
+                let changed = text.replacen("9007199254740993", "9007199254740992", 1);
+                assert_ne!(changed, text);
+                fs::write(&file, changed).unwrap();
+                let err = Journal::open(&tmp.0, &plan, &TASKS).err().unwrap();
+                assert!(err.contains("journal digest or sequence mismatch"), "{err}");
+                fs::write(&file, &text).unwrap();
+            }
             if before {
                 let tail = text.lines().last().unwrap();
                 fs::write(&file, &text[..text.len() - 1 - tail.len() / 2]).unwrap();
             }
             let replay = Journal::open(&tmp.0, &plan, &TASKS).unwrap();
             let first = replay.terminal(0).unwrap();
-            assert!(matches!(first.record, TerminalRecord::Database(_)));
+            let TerminalRecord::Database(raw) = &first.record else {
+                panic!("replay did not retain the terminal event bytes");
+            };
+            assert!(text
+                .lines()
+                .any(|line| line.ends_with(&format!(",\"event\":{raw}}}"))));
+            assert_eq!(first.seal_digest, seal);
             assert!(!first.completed);
             let decoded = first.record().unwrap();
             assert_eq!(decoded.string("status").unwrap(), "failed");

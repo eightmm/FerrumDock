@@ -2612,11 +2612,12 @@ fn streamed_screen_reports_match_the_formatted_strings_byte_for_byte() {
         .unwrap();
         assert_eq!(fs::read(dir.join(name)).unwrap(), expected.as_bytes());
     }
-    assert!(fs::read_dir(dir).unwrap().all(|e| !e
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".tmp.")));
+    assert!(fs::read_dir(dir).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp.")
+    }));
 }
 
 #[test]
@@ -4394,9 +4395,22 @@ fn resume_keeps_unstarted_device_work_pending_and_reuses_completed_shards() {
         assert_eq!(journal_commits(&tmp.0), 1);
         {
             let journal = cfg.journal.as_ref().unwrap().lock().unwrap();
-            let (row, _) = screen_journal::decode(journal.terminal(0).unwrap()).unwrap();
+            let live = journal.terminal(0).unwrap();
+            let disk = db.then(|| journal.replay_for_test().unwrap());
+            let committed = if let Some(disk) = &disk {
+                assert!(live.record().is_err());
+                disk.terminal(0).unwrap()
+            } else {
+                live
+            };
+            let (row, _) = screen_journal::decode(committed).unwrap();
+            assert_eq!(row.id, tasks[0].id);
             assert_eq!(row.status, "completed");
             assert!(row.total_evaluations > 0);
+            assert_eq!(
+                journal.attempt_work(0)[0].unwrap().search_evaluations,
+                row.total_evaluations
+            );
             assert!(journal.attempt_work(1).is_empty());
             assert!(journal.terminal(1).is_none());
         }
