@@ -53,7 +53,7 @@ STAGED_FLAGS = [*ORDINARY_FLAGS, '--staged-opt00-workspace']
 
 def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measured=False,
                    include_warm=True, plan_extra=None, plan_drop=(), warm_batch_override=None,
-                   warm_record=None):
+                   warm_record=None, measured_batches_extra=None, measured_record_batches=None):
     library = root / 'library'
     library.write_text('row 0 a b c ligand pdbqt\n')
     ptx = root / 'kernel.ptx'
@@ -90,6 +90,8 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
     db.write_bytes(b'fixture')
     record = dict(name='1', count=1, manifest_sha256=verify_scale.digest(root / '1.json'),
                   result_sha256=verify_scale.digest(db))
+    if measured_record_batches is not None:
+        record['batches'] = measured_record_batches
     warm_entry = dict(name='warm') if warm_record is None else warm_record
     (root / 'verified.jsonl').write_text(json.dumps(warm_entry) + '\n' + json.dumps(record))
 
@@ -102,7 +104,10 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
         receptor=dict(fdmol_path=str(library), fdmol_sha256=plan['library']))
     manifest['box'] = dict(center_angstrom=[0]*3, size_angstrom=[20]*3)
     row['manifest_json'] = json.dumps(manifest)
-    batch = dict(configuration=batch_config(staged_measured), batches=dict(workspace_oom_splits=0),
+    measured_batches = dict(workspace_oom_splits=0)
+    if measured_batches_extra:
+        measured_batches.update(measured_batches_extra)
+    batch = dict(configuration=batch_config(staged_measured), batches=measured_batches,
                  tasks=[dict(task, ligand='library#row=0', torsions=8, status='completed', modes_written=3,
                              total_evaluations=20000, best_reported_score=-3)],
                  result_db_sha256=record['result_sha256'], stage_timing_ms=dict(total_evaluations=20000))
@@ -125,6 +130,25 @@ def run_cli(root, library, ptx, row, extra_args=(), out_name='report.json'):
 
 
 class VerifyScaleWorkspace(unittest.TestCase):
+    def test_receipt_pins_plan_and_records_as_parsed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(root)
+            plan = root/'plan.json'
+            records = root/'verified.jsonl'
+            expected = verify_scale.digest(plan), verify_scale.digest(records)
+            verify = verify_scale.verify
+
+            def replace_after_verification(*args, **kwargs):
+                result = verify(*args, **kwargs)
+                plan.write_bytes(b'{}')
+                records.write_bytes(b'')
+                return result
+
+            with patch.object(verify_scale, 'verify', side_effect=replace_after_verification):
+                report = run_cli(root, *args)
+            self.assertEqual((report['plan_sha256'], report['records_sha256']), expected)
+
     def test_report_active_torsions_and_shortfall_from_cross_checked_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -219,6 +243,7 @@ class VerifyScaleWorkspace(unittest.TestCase):
             report = run_cli(root, library, ptx, row, ['--expect-staged-opt00-workspace'])
             self.assertIs(report['expect_staged_opt00_workspace'], True)
             self.assertIs(report['warm_batch_verified'], True)
+            self.assertEqual(report['reports'][0]['batch_sha256'], verify_scale.digest(root/'1/batch_manifest.json'))
             self.assertEqual(report['warm_batch_sha256'], verify_scale.digest(root/'warm/batch_manifest.json'))
 
     def test_staged_cli_rejects_conflicting_plan_flags_or_override(self):
@@ -384,3 +409,163 @@ class VerifyScaleWorkspace(unittest.TestCase):
                 report = run_cli(root, library, ptx, row)
                 self.assertIs(report['expect_staged_opt00_workspace'], False)
                 self.assertIs(report['warm_batch_verified'], False)
+
+    def test_grid_oom_exact_retries_validation_and_return_shape(self):
+        clean = {'batches': {'workspace_oom_splits': 0}}
+        explicit_zero = {'batches': {'workspace_oom_splits': 0, 'grid_oom_exact_retries': 0}}
+        self.assertEqual(verify_scale.check_oom_counters(clean, record=explicit_zero), (0, 0))
+        self.assertEqual(verify_scale.check_oom_counters(explicit_zero, record=clean), (0, 0))
+
+        recovered = {'batches': {'workspace_oom_splits': 0, 'grid_oom_exact_retries': 2}}
+        with self.assertRaisesRegex(ValueError, 'forbids OOM.*grid_oom_exact_retries=2'):
+            verify_scale.check_oom_counters(recovered)
+        # Retain 2-tuple shape and workspace-only meaning of exact_retries.
+        self.assertEqual(verify_scale.check_oom_counters(recovered, allow_oom_recovery=True), (0, 0))
+        self.assertEqual(
+            verify_scale.check_oom_counters(recovered, allow_oom_recovery=True, record=recovered),
+            (0, 0),
+        )
+        self.assertEqual(
+            verify_scale.check_oom_counters(recovered, allow_oom_recovery=True, record={'name': '1'}),
+            (0, 0),
+        )
+
+        mixed = {'batches': {'workspace_oom_splits': 1, 'workspace_oom_exact_retries': 3,
+                             'grid_oom_exact_retries': 2}}
+        self.assertEqual(
+            verify_scale.check_oom_counters(mixed, allow_oom_recovery=True, record=mixed),
+            (1, 3),
+        )
+
+        # Record drift is rejected whenever batches is present on the record.
+        for batch, record in (
+                (recovered, clean),
+                (recovered, explicit_zero),
+                (recovered, {'batches': {'workspace_oom_splits': 0, 'grid_oom_exact_retries': 1}}),
+                (clean, recovered),
+                (explicit_zero, recovered),
+        ):
+            with self.subTest(batch=batch, record=record):
+                with self.assertRaisesRegex(ValueError, 'counters differ'):
+                    verify_scale.check_oom_counters(batch, allow_oom_recovery=True, record=record)
+
+        # Reject non-integer, bool, and negative values in batch or record.
+        for bad in (None, False, True, -1, 0.0, 1.0, '0', '2', [], {}):
+            bad_container = {'batches': {'workspace_oom_splits': 0, 'grid_oom_exact_retries': bad}}
+            with self.subTest(bad_batch=bad), self.assertRaisesRegex(ValueError, 'grid_oom_exact_retries'):
+                verify_scale.check_oom_counters(bad_container, allow_oom_recovery=True)
+            with self.subTest(bad_record=bad), self.assertRaisesRegex(ValueError, 'grid_oom_exact_retries'):
+                verify_scale.check_oom_counters(clean, allow_oom_recovery=True, record=bad_container)
+
+        # Reject misplaced grid_oom_exact_retries in batch or record, even when 0 and recovery is allowed.
+        misplaced_batches = [
+            ('batch_top', {'batches': {'workspace_oom_splits': 0}, 'grid_oom_exact_retries': 0}),
+            ('batch_grid_cache', {'batches': {'workspace_oom_splits': 0},
+                                  'grid_cache': {'grid_oom_exact_retries': 1}}),
+            ('batch_configuration', {'batches': {'workspace_oom_splits': 0},
+                                     'configuration': dict(batch_config(False), grid_oom_exact_retries=0)}),
+        ]
+        for label, bad_batch in misplaced_batches:
+            with self.subTest(misplaced=label):
+                with self.assertRaisesRegex(ValueError, 'misplaced grid_oom_exact_retries'):
+                    verify_scale.check_oom_counters(bad_batch, allow_oom_recovery=True)
+        with self.assertRaisesRegex(ValueError, 'misplaced grid_oom_exact_retries'):
+            verify_scale.check_batch_mapping(misplaced_batches[2][1], False)
+
+        misplaced_records = [
+            ('record_top_no_batches', {'name': '1', 'grid_oom_exact_retries': 0}),
+            ('record_top_with_batches', {'name': '1', 'batches': {'workspace_oom_splits': 0},
+                                         'grid_oom_exact_retries': 0}),
+            ('record_cache_no_batches', {'name': '1', 'cache': {'grid_oom_exact_retries': 1}}),
+            ('record_grid_cache_with_batches', {'name': '1', 'batches': {'workspace_oom_splits': 0},
+                                                'grid_cache': {'grid_oom_exact_retries': 0}}),
+        ]
+        for label, bad_record in misplaced_records:
+            with self.subTest(misplaced_record=label):
+                with self.assertRaisesRegex(ValueError, 'misplaced grid_oom_exact_retries'):
+                    verify_scale.check_oom_counters(clean, allow_oom_recovery=True, record=bad_record)
+
+    def test_cli_grid_oom_exact_retries_fresh_warm_measured_and_recovery(self):
+        # Clean run reports grid_oom_exact_retries=0 on per-size report.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(root)
+            report = run_cli(root, *args)
+            per_size = report['reports'][0]
+            self.assertEqual(per_size['workspace_oom_splits'], 0)
+            self.assertEqual(per_size['workspace_oom_exact_retries'], 0)
+            self.assertEqual(per_size['grid_oom_exact_retries'], 0)
+            self.assertIs(per_size['oom_recovery_allowed'], False)
+
+        # Measured batch with grid_oom_exact_retries > 0 fails fresh qualification, passes with --allow-oom-recovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(
+                root,
+                measured_batches_extra={'grid_oom_exact_retries': 2},
+                measured_record_batches={'workspace_oom_splits': 0, 'grid_oom_exact_retries': 2},
+            )
+            with self.assertRaisesRegex(ValueError, 'forbids OOM'):
+                run_cli(root, *args, out_name='fresh.json')
+            report = run_cli(root, *args, ['--allow-oom-recovery'], out_name='recovery.json')
+            per_size = report['reports'][0]
+            self.assertEqual(per_size['workspace_oom_splits'], 0)
+            self.assertEqual(per_size['workspace_oom_exact_retries'], 0)
+            self.assertEqual(per_size['grid_oom_exact_retries'], 2)
+            self.assertIs(per_size['oom_recovery_allowed'], True)
+
+        # Measured record drift fails even with --allow-oom-recovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(
+                root,
+                measured_batches_extra={'grid_oom_exact_retries': 2},
+                measured_record_batches={'workspace_oom_splits': 0},
+            )
+            with self.assertRaisesRegex(ValueError, 'counters differ'):
+                run_cli(root, *args, ['--allow-oom-recovery'])
+
+        # Warm batch with grid_oom_exact_retries > 0 fails fresh qualification, passes with --allow-oom-recovery,
+        # and rejects warm record drift.
+        for staged in (False, True):
+            flags = ['--expect-staged-opt00-workspace'] if staged else []
+            with self.subTest(staged=staged, case='warm_retry'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                warm_batches = dict(workspace_oom_splits=0, grid_oom_exact_retries=1)
+                warm_batch = dict(configuration=batch_config(staged), batches=warm_batches)
+                warm_entry = dict(name='warm', batches=warm_batches)
+                args = make_scale_run(root, staged_plan=staged, staged_warm=staged, staged_measured=staged,
+                                      warm_batch_override=warm_batch, warm_record=warm_entry)
+                with self.assertRaisesRegex(ValueError, 'forbids OOM'):
+                    run_cli(root, *args, flags, out_name='fresh.json')
+                report = run_cli(root, *args, [*flags, '--allow-oom-recovery'], out_name='recovery.json')
+                self.assertEqual(report['reports'][0]['grid_oom_exact_retries'], 0)
+                self.assertIs(report['oom_recovery_allowed'], True)
+
+            with self.subTest(staged=staged, case='warm_drift'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                warm_batch = dict(configuration=batch_config(staged), batches=dict(workspace_oom_splits=0))
+                warm_entry = dict(name='warm', batches=dict(workspace_oom_splits=0, grid_oom_exact_retries=1))
+                args = make_scale_run(root, staged_plan=staged, staged_warm=staged, staged_measured=staged,
+                                      warm_batch_override=warm_batch, warm_record=warm_entry)
+                with self.assertRaisesRegex(ValueError, 'counters differ'):
+                    run_cli(root, *args, [*flags, '--allow-oom-recovery'])
+
+        # Legacy run without warm/ still rejects misplaced or nonzero warm record grid_oom_exact_retries.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(
+                root, include_warm=False,
+                warm_record=dict(name='warm', batches=dict(workspace_oom_splits=0, grid_oom_exact_retries=1)),
+            )
+            with self.assertRaisesRegex(ValueError, 'forbids OOM'):
+                run_cli(root, *args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = make_scale_run(
+                root, include_warm=False,
+                warm_record=dict(name='warm', grid_oom_exact_retries=0),
+            )
+            with self.assertRaisesRegex(ValueError, 'misplaced grid_oom_exact_retries'):
+                run_cli(root, *args, ['--allow-oom-recovery'])

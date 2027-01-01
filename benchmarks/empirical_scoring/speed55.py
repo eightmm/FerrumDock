@@ -26,6 +26,22 @@ def signature(lines, ids):
     return out
 
 
+def check_clean_batches(m):
+    if not isinstance(m, dict) or not isinstance(m.get('batches'), dict):
+        raise ValueError('missing or invalid batches summary')
+    batches = m['batches']
+    if 'workspace_oom_splits' not in batches:
+        raise ValueError('missing workspace_oom_splits')
+    splits = batches['workspace_oom_splits']
+    if type(splits) is not int or splits != 0:
+        raise ValueError(f'unclean workspace_oom_splits: {splits!r}')
+    for key in ('workspace_oom_exact_retries', 'grid_oom_exact_retries'):
+        if key in batches:
+            value = batches[key]
+            if type(value) is not int or value != 0:
+                raise ValueError(f'unclean {key}: {value!r}')
+
+
 def main(fd, local, reader, dest, size=256):
     expected = {256:523194362, 1024:2090955893, 10000:20423123657, 100000:204230590901}[size]
     if not __debug__:
@@ -68,8 +84,8 @@ def main(fd, local, reader, dest, size=256):
         assert a['pipeline_drained'] and a['credits_released'] and a['completed']==count and m['verified_tasks_reused']==0
         assert [t['task_id'] for t in m['tasks']] == [t['task_id'] for t in tasks]
         assert sha(d/'results.parquet') == m['result_db_sha256']
-        assert m['batches']['workspace_oom_splits']==0 and p['verify_inputs']['count']==count*2
-        assert m['batches'].get('workspace_oom_exact_retries',0)==0
+        check_clean_batches(m)
+        assert p['verify_inputs']['count']==count*2
         outstanding = peak = 0
         with (d/'journal.jsonl').open() as stream:
             events = [json.loads(line)['event']['kind'] for line in stream]

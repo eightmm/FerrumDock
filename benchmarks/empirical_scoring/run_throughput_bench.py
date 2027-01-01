@@ -318,12 +318,17 @@ def check_screen(out: Path, task_ids: list[str], record: dict) -> None:
         require(0 < footer <= size - 12 and stream.read(4) == b'PAR1', 'invalid Parquet footer')
         stream.seek(0)
         require(hashlib.file_digest(stream, 'sha256').hexdigest() == batch['result_db_sha256'], 'DB digest mismatch')
-    splits = batch['batches']['workspace_oom_splits']
+    batches = batch.get('batches')
+    require(isinstance(batches, dict) and 'workspace_oom_splits' in batches, 'invalid batches summary')
+    splits = batches['workspace_oom_splits']
     require(type(splits) is int and splits >= 0, 'invalid split counter')
     record['workspace_oom_splits'] = splits
-    retries = batch['batches'].get('workspace_oom_exact_retries', 0)
+    retries = batches.get('workspace_oom_exact_retries', 0)
     require(type(retries) is int and retries >= 0, 'invalid exact retry counter')
     record['workspace_oom_exact_retries'] = retries
+    grid_retries = batches.get('grid_oom_exact_retries', 0)
+    require(type(grid_retries) is int and grid_retries >= 0, 'invalid grid exact retry counter')
+    record['grid_oom_exact_retries'] = grid_retries
 
 
 def dock_command(cpx: str, backend: str) -> list[str]:
@@ -454,6 +459,7 @@ def bench_screen(runner: Runner, args, tmp: Path, n_lig: int, repeats: int, resu
         "vram_samples": sum(r["vram_samples"] for r in records),
         "workspace_oom_splits": sum(r["workspace_oom_splits"] for r in records),
         "workspace_oom_exact_retries": sum(r["workspace_oom_exact_retries"] for r in records),
+        "grid_oom_exact_retries": sum(r["grid_oom_exact_retries"] for r in records),
     })
     print(f"[CUDA SCREEN cold] n={n_lig:3d} | med={med_s:6.3f}s | {lig_per_s:7.2f} lig/s | peak_RSS={rss:6.1f} MiB | sampled_process_VRAM={'unavailable' if vram is None else f'{vram} MiB'}")
 

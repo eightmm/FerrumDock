@@ -68,6 +68,23 @@ had 2,044,349,731 evaluations and 3,000 stored poses. SM clocks were
 higher for the candidate in all ten pairs. This is a same-roster repeat,
 not 20,320 distinct ligands or a clock-controlled sustained result.
 
+`re10-widebase1` tested `wide_base` in 10k ABBA: 47.54, 54.25, 52.69,
+45.81 tasks/s. Pooled A → B was 46.66 → 53.46 tasks/s (+14.56%), or
+21.43 → 18.71 amortized ms/task. Both pairs favored B (+14.10%, +15.02%);
+both also had higher median SM clocks on B. All 40,064 rows including the
+warm pair matched the reference signatures, with 20,447,882,825 evaluations
+per measured run. No 100k measurement for this variant. Neither a
+head-to-head comparison with `full_exp` nor a 55 tasks/s qualification.
+
+`re10-tcold1` tested `bound_cold` in 10k ABBA: 45.22, 50.06, 53.35,
+40.39 tasks/s. Pooled A → B was 42.67 → 51.65 tasks/s (23.44 → 19.36
+amortized ms/task). Both pairs favored B (+10.71%, +32.08%) but the
+controls varied substantially. `owner10-1` found 4, 2, 0 and 18 of the
+39 live owner intervals per launch below 40 tasks/s. No interval was
+removed. All 40,064 rows including the warm pair matched the references;
+20,447,882,825 evaluations per measured run. The +21.05% pooled gain
+from just two pairs does not qualify a sustained 20% improvement.
+
 `re10-dexp2` extended `full_exp` to 10k ABBA after separate 32-task
 pilots. Rates were 48.16, 54.09, 54.09, 47.93 tasks/s; median 48.04 →
 54.09/s (20.81 → 18.49 ms/task amortized), paired +12.58% (+12.30%,
@@ -157,6 +174,15 @@ These are correlated completion intervals, not task latencies, independent
 replicates or a sustained qualification. The radial BA worker overlap
 remains included.
 
+`triple1-scale1` extended `wide_both` to 1k ordered screens. All 20,320
+rows including warm and pilot matched their respective reference signatures.
+Throughput pooled over 10 measured pairs was 39.71 → 44.28 tasks/s
+(25.18 → 22.58 amortized ms/task). The median paired change was +12.73%
+(five-block bootstrap interval +4.71% to +18.74%), but the range was
+−14.44% to +40.87%. Nine pairs favored B; only one B run reached 50/s.
+Median paired CUDA kernel interval change was −12.79%, with all ten lower.
+The four-fixture kernel gain did not establish a 50/s screening result.
+
 `align1-live1` (`radalign` on top of `wide_both`, unchanged host allocation)
 reduced the same four-fixture kernel time from 496.79 to 435.92 ms, paired
 −12.24% [−12.40, −12.17], 10/10 wins. The control was stock, not `wide_both`;
@@ -235,17 +261,30 @@ batch effort classes; the sampled chain cannot certify the whole batch.
 
 `clone-jan1` reproduced **atomic variation before any MC proposal**.
 Stock PTX, Warp4, 10GS seed 42, logical chain 1,023 copied to every slot,
-widths 1/3/4/5/32/33/1,024, fresh 0–4 proposal prefixes, 12 repeats each.
+widths 1/3/4/5/32/33/1,024, 0–4 proposal prefixes, 12 repeats each.
+Chains were initialized afresh; workspaces were reused per width, shared
+by atomic and in-loop ordered, separate for staged ordered.
 Atomic: 207/66,120 slot snapshots differed from the within-cell mode
 (which always matched width one). At width 1,024 after initialization
 alone, 14/12,288 differed across three mixed launches. All 14 differed
 in current energy, gradient norm and best energy bits; ten differed in
 evaluations. Iterations, RNG state and proposal count did not differ.
-Both ordered paths had zero nonmodal slots and matched each other at all
-66,120 slots. These are diagnostic clones, not independent ligand trials.
+Both ordered paths had zero nonmodal slots and matched each other and
+their width-one control at all 66,120 slots. These are diagnostic clones, not independent ligand trials.
 The initialization includes local optimization, not just evaluation one.
 This does not identify the first divergent instruction or reproduce the
 specific earlier `many-first1` outlier.
+
+`init-clone1` swept the local initialization cap (1, 2, 3, 4, 8, 16,
+32, 64, 96, 114, 180) at width 1,024 with the same logical clone,
+zero proposals and 12 fresh initializations per cap. All 135,168 slots
+per mapping matched their respective within-cap mode. `fresh-clone1`
+allocated a new workspace object per launch, limited initialization to
+one attempt and added width one. All 135,300 slots per mapping matched
+their respective first width-one snapshot at the same cap. At cap one
+all initialized with exactly one evaluation. These are separate launches,
+not trajectory checkpoints. Neither sweep reproduced the earlier variation;
+this does not attribute it to workspace reuse or rule out atomic variation.
 
 `shared-cross1` exported the actual per-warp shared coordinates and atom
 gradients with diagnostic PTX `d07caf52e5bf`, not the unused global scratch.
@@ -1072,6 +1111,37 @@ batch task and emits `effort_by_active_torsions` for nonempty bands 0–3,
 counts matched the original table on all 40 staged/reuse replay databases.
 If the journal observer misses a first commit, the paired report retains
 all launches and marks that metric unavailable with per-arm missing counts.
+
+`jlock-live2` used a separate instrumented build based on `3aa31c38`.
+The original report stopped on the third 1k repeat: 251 journal commit
+syncs versus 247 checkpoint syncs. `lock-summary1` rechecked all five
+completed runs (32 warm, 64 check, three 1k repeats), including stored
+signatures, effort, journal spans and DB digests. `seal_group` syncs the
+whole dirty checkpoint under the DB mutex. A later group can refer to
+already synced spans; these counts need not match. The records do not
+identify the four groups. Prior-attempt lock acquisition took a median
+257 ms per 1k run (0.93% of wall). This includes uncontended calls and
+cannot be subtracted from wall time. No lock or sync was removed here.
+
+### Fresh screens versus recovery evidence
+
+`verify_scale.py` rejects nonzero workspace split, workspace exact-retry
+or grid exact-retry counts by default, including warm batches. Use
+`--allow-oom-recovery` only to examine an intentional recovery run; this
+does not qualify it as fresh throughput. The general throughput runner
+records all three counters and totals only the measured repetitions.
+New proofs hash the plan and records as read, the warm manifest when
+present and each measured batch manifest. Paired overlap and soak reports
+recheck the inputs rather than relying on cached counters. Missing legacy
+hashes are not retrospective evidence that the old files were unchanged.
+
+`recovery_wave.py` checks clean, SIGKILL and file-limit runs against the
+same ordered tasks, including CPU completion and positive effort. For one
+interruption, preserve complete journal events through the last newline,
+reuse prior commits and retry exactly the uncommitted intents. Verify
+attempts per task, a single commit per ID and one terminal finalization.
+This checks logical recovery, not physical Parquet row order, power loss,
+ENOSPC or real GPU exhaustion.
 
 ## Torsion-bank selection (opt-in CPU stage, 2026-12-31)
 

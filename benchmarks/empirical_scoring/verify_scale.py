@@ -51,6 +51,15 @@ def check_inputs(m, task, summary, library, receptors):
 
 STAGED_FLAG = '--staged-opt00-workspace'
 STAGED_OVERRIDE = 'staged_opt00_workspace'
+GRID_OOM_RETRIES = 'grid_oom_exact_retries'
+
+
+def _reject_misplaced_grid_oom_retries(container, label):
+    require(GRID_OOM_RETRIES not in container, f'misplaced {GRID_OOM_RETRIES} in {label}')
+    for key, value in container.items():
+        if key != 'batches' and isinstance(value, dict):
+            require(GRID_OOM_RETRIES not in value,
+                    f'misplaced {GRID_OOM_RETRIES} in {label} ({key})')
 
 
 def _is_staged_flag(flag):
@@ -107,6 +116,7 @@ def check_plan_workspace(plan, expect_staged_opt00_workspace):
 def check_batch_mapping(batch, expect_staged_opt00_workspace):
     mapping = ordered_mapping(expect_staged_opt00_workspace)
     require(isinstance(batch, dict), 'invalid batch manifest')
+    _reject_misplaced_grid_oom_retries(batch, 'batch manifest')
     batches = batch.get('batches')
     if isinstance(batches, dict):
         require(STAGED_OVERRIDE not in batches, 'misplaced staged_opt00_workspace in batch manifest')
@@ -125,10 +135,21 @@ def check_batch_mapping(batch, expect_staged_opt00_workspace):
 
 def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_oom_recovery=False):
     require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
+    require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
     warm_dir = root / 'warm'
     warm_manifest = warm_dir / 'batch_manifest.json'
     if not expect_staged_opt00_workspace and not warm_dir.exists():
         # Legacy ordinary controls may archive only measured sizes without warm/.
+        if record is not None:
+            require(isinstance(record, dict), 'invalid verified record')
+            _reject_misplaced_grid_oom_retries(record, 'verified record')
+            if 'batches' in record:
+                splits, exact_retries, grid_retries = _parse_oom_counters(record, 'verified record')
+                if not allow_oom_recovery:
+                    require(splits == 0 and exact_retries == 0 and grid_retries == 0,
+                            f'fresh scale qualification forbids OOM recovery '
+                            f'(workspace_oom_splits={splits}, workspace_oom_exact_retries={exact_retries}, '
+                            f'grid_oom_exact_retries={grid_retries})')
         return None
     require(warm_manifest.is_file(), 'missing warm batch manifest')
     data = warm_manifest.read_bytes()
@@ -243,8 +264,9 @@ def check_build(revision, dirty, expected_revision=None):
     return clean
 
 
-def parse_oom_counters(container, label='batch manifest'):
+def _parse_oom_counters(container, label='batch manifest'):
     require(isinstance(container, dict), f'invalid {label}')
+    _reject_misplaced_grid_oom_retries(container, label)
     batches = container.get('batches')
     require(isinstance(batches, dict), f'missing or invalid batches summary in {label}')
     require('staged_opt00_workspace' not in batches, f'misplaced staged_opt00_workspace in {label}')
@@ -257,22 +279,42 @@ def parse_oom_counters(container, label='batch manifest'):
                 f'invalid workspace_oom_exact_retries in {label}')
     else:
         exact_retries = 0
+    if GRID_OOM_RETRIES in batches:
+        grid_retries = batches[GRID_OOM_RETRIES]
+        require(type(grid_retries) is int and grid_retries >= 0,
+                f'invalid {GRID_OOM_RETRIES} in {label}')
+    else:
+        grid_retries = 0
+    return splits, exact_retries, grid_retries
+
+
+def parse_oom_counters(container, label='batch manifest'):
+    splits, exact_retries, _ = _parse_oom_counters(container, label)
     return splits, exact_retries
 
 
-def check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
+def _check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
     require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
-    splits, exact_retries = parse_oom_counters(batch, 'batch manifest')
+    splits, exact_retries, grid_retries = _parse_oom_counters(batch, 'batch manifest')
     if record is not None:
         require(isinstance(record, dict), 'invalid verified record')
+        _reject_misplaced_grid_oom_retries(record, 'verified record')
         if 'batches' in record:
-            rec_splits, rec_retries = parse_oom_counters(record, 'verified record')
-            require((rec_splits, rec_retries) == (splits, exact_retries),
+            rec_splits, rec_retries, rec_grid_retries = _parse_oom_counters(record, 'verified record')
+            require((rec_splits, rec_retries, rec_grid_retries) == (splits, exact_retries, grid_retries),
                     'verified record OOM counters differ from batch manifest')
     if not allow_oom_recovery:
-        require(splits == 0 and exact_retries == 0,
+        require(splits == 0 and exact_retries == 0 and grid_retries == 0,
                 f'fresh scale qualification forbids OOM recovery '
-                f'(workspace_oom_splits={splits}, workspace_oom_exact_retries={exact_retries})')
+                f'(workspace_oom_splits={splits}, workspace_oom_exact_retries={exact_retries}, '
+                f'grid_oom_exact_retries={grid_retries})')
+    return splits, exact_retries, grid_retries
+
+
+def check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
+    splits, exact_retries, _ = _check_oom_counters(
+        batch, allow_oom_recovery=allow_oom_recovery, record=record
+    )
     return splits, exact_retries
 
 
@@ -290,9 +332,12 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
     if restart is not None:
         record = restart_record(restart, record, binary)
         directory = restart/'resumed'
-    batch = json.loads((directory/'batch_manifest.json').read_text())
+    batch_bytes = (directory/'batch_manifest.json').read_bytes()
+    batch_sha256 = hashlib.sha256(batch_bytes).hexdigest()
+    batch = json.loads(batch_bytes)
+    del batch_bytes
     check_batch_mapping(batch, expect_staged_opt00_workspace)
-    splits, exact_retries = check_oom_counters(
+    splits, exact_retries, grid_retries = _check_oom_counters(
         batch,
         allow_oom_recovery=allow_oom_recovery,
         record=record if restart is None else None,
@@ -330,10 +375,11 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
             batch['stage_timing_ms']['total_evaluations'], 'missing records or mixed builds')
     revision, dirty = builds.pop()
     clean = check_build(revision, dirty, expected_revision)
-    return dict(n=size, row_groups=file.metadata.num_row_groups, effort=dict(effort),
+    return dict(n=size, batch_sha256=batch_sha256, row_groups=file.metadata.num_row_groups, effort=dict(effort),
                 effort_by_active_torsions=groups,
                 build=(revision, dirty), embedded_clean_revision=clean,
                 workspace_oom_splits=splits, workspace_oom_exact_retries=exact_retries,
+                grid_oom_exact_retries=grid_retries,
                 oom_recovery_allowed=allow_oom_recovery,
                 roster=record['manifest_sha256'], receptor_count=receptor_count, sha256=batch['result_db_sha256'])
 
@@ -352,10 +398,12 @@ def main(argv=None):
     p.add_argument('--expect-staged-opt00-workspace', action='store_true',
                    help='require staged OPT00 workspace in plan, warm batch, each measured batch and every row')
     p.add_argument('--allow-oom-recovery', action='store_true',
-                   help='allow nonzero workspace_oom_splits or workspace_oom_exact_retries for intentional recovery/replay')
+                   help='allow nonzero workspace_oom_splits, workspace_oom_exact_retries, '
+                        'or grid_oom_exact_retries for intentional recovery/replay')
     args = p.parse_args(argv)
     require(not args.out.exists(), 'provide a new output file')
-    plan = json.loads((args.root/'plan.json').read_text())
+    plan_bytes = (args.root/'plan.json').read_bytes()
+    plan = json.loads(plan_bytes)
     check_plan_workspace(plan, args.expect_staged_opt00_workspace)
     if args.expect_staged_opt00_workspace:
         require(plan['sizes'], 'staged OPT00 workspace verification needs measured rows')
@@ -382,7 +430,8 @@ def main(argv=None):
                 library[index] = (fields[5], fields[6])
     reports = []
     multi = plan.get('multi', False)
-    records = [json.loads(line) for line in (args.root/'verified.jsonl').read_text().splitlines()]
+    record_bytes = (args.root/'verified.jsonl').read_bytes()
+    records = [json.loads(line) for line in record_bytes.splitlines()]
     require([r['name'] for r in records] == ['warm', *map(str, plan['sizes'])], 'wrong scale run roster')
     if isinstance(records[0], dict) and isinstance(records[0].get('batches'), dict):
         require(STAGED_OVERRIDE not in records[0]['batches'], 'misplaced staged_opt00_workspace in warm record')
@@ -415,8 +464,8 @@ def main(argv=None):
                                expect_staged_opt00_workspace=args.expect_staged_opt00_workspace,
                                warm_batch_verified=warm_digest is not None, warm_batch_sha256=warm_digest,
                                expected_revision=args.expected_revision,
-                               plan_sha256=digest(args.root/'plan.json'),
-                               records_sha256=digest(args.root/'verified.jsonl')))
+                               plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
+                               records_sha256=hashlib.sha256(record_bytes).hexdigest()))
 
 
 if __name__ == '__main__':

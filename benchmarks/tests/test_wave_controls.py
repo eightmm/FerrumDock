@@ -16,7 +16,7 @@ from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
 from recover_scale import prefix
 from soak_report import matched_plans, memory, progress_counts
-from speed55 import signature
+from speed55 import check_clean_batches, signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
 from verify_scale import check_build, check_inputs, check_oom_counters, verify_roster, digest, restart_record
@@ -528,7 +528,8 @@ class WaveControls(unittest.TestCase):
     def test_recovery_rejects_fallback_and_leaked_credits(self):
         accounting = dict(completed=2, tasks_total=2, pipeline_drained=True, credits_released=True,
                           failed=0, cancelled=0)
-        m = dict(configuration=dict(backend='cpu'), accounting=accounting)
+        task = dict(status='completed', evaluations_complete=True, total_evaluations=10, device_ordinal=None)
+        m = dict(configuration=dict(backend='cpu'), accounting=accounting, tasks=[task, task])
         validate_execution(m, [], 'cpu', 2)
         with self.assertRaises(ValueError):
             validate_execution(m, [], 'cuda', 2)
@@ -585,6 +586,20 @@ class WaveControls(unittest.TestCase):
         for multi, inline in [(False, False), (True, True)]:
             with self.assertRaises(ValueError):
                 execution_flags(multi, inline, True)
+
+    def test_speed55_rejects_missing_or_unclean_oom_counters(self):
+        clean = {'batches': {'workspace_oom_splits': 0}}
+        check_clean_batches(clean)
+        check_clean_batches({'batches': {'workspace_oom_splits': 0,
+                                         'workspace_oom_exact_retries': 0,
+                                         'grid_oom_exact_retries': 0}})
+        for invalid in (None, {}, {'batches': None}, {'batches': {}}):
+            with self.assertRaises(ValueError):
+                check_clean_batches(invalid)
+        for key in ('workspace_oom_splits', 'workspace_oom_exact_retries', 'grid_oom_exact_retries'):
+            for value in (1, None, False, True, -1, 0.0, '0'):
+                with self.assertRaisesRegex(ValueError, key):
+                    check_clean_batches({'batches': dict(clean['batches'], **{key: value})})
 
     def test_scale_separates_no_oom_qualification_from_recovery(self):
         clean = {'batches': {'workspace_oom_splits': 0}}

@@ -322,16 +322,58 @@ def validate_drain(m, count):
     return dict(samples=samples, attempts=attempts, max_ready_wait_ms=wait)
 
 
+def validate_lineage(batch, events, prefix, tasks, multi_overlap):
+    """One interruption: keep committed tasks and retry only open intents."""
+    require(events and events[0]['kind'] == 'header' and events[-1]['kind'] == 'finalized'
+            and sum(e['kind'] == 'finalized' for e in events) == 1
+            and events[:len(prefix)] == prefix, 'journal prefix or finalization drift')
+    ids = [t['task_id'] for t in tasks]
+    commits = {e['task_id'] for e in prefix if e['kind'] == 'db_commit'}
+    opened = {e['task_id'] for e in prefix if e['kind'] == 'intent'}
+    pending = opened - commits
+    require(commits <= opened and batch['verified_tasks_reused'] == len(commits), 'reuse mismatch')
+    require(collections.Counter(e['task_id'] for e in events if e['kind'] == 'db_commit')
+            == collections.Counter(ids), 'duplicate or missing commit')
+    expected = collections.Counter((key, 1) for key in ids)
+    expected.update((key, 2) for key in pending)
+    intents = [e for e in events if e['kind'] == 'intent']
+    require(all(type(e['attempt']) is int for e in intents)
+            and collections.Counter((e['task_id'], e['attempt']) for e in intents) == expected
+            and all(e['attempt'] == 1 for e in prefix if e['kind'] == 'intent'),
+            'unexpected attempt roster')
+    active = {}
+    for event in events:
+        if event['kind'] == 'intent':
+            key = event['task_id']
+            require((key in active) == (event['attempt'] == 2), 'out-of-order attempt')
+            active[key] = event['attempt']
+        elif event['kind'] == 'db_commit':
+            require(type(event.get('attempt')) is int and active.pop(event['task_id'], None) == event['attempt'],
+                    'commit without matching open attempt')
+    require(len(batch['tasks']) == len(tasks) and all(
+        row['task_id'] == task['task_id'] and row['seed'] == task['seed']
+        and row['attempts'] == 1 + (task['task_id'] in pending)
+        for row, task in zip(batch['tasks'], tasks)), 'order, seed or attempts drift')
+    if multi_overlap:
+        require(batch['configuration']['verify_overlap_receptors'] == 4 and
+                [t['receptor'] for t in batch['tasks']] == [t['receptor'] for t in tasks],
+                'wrong receptor policy')
+
+
 def validate_execution(m, events, backend, count):
     cfg, accounting = m['configuration'], m['accounting']
     require(cfg['backend'] == backend and accounting['completed'] == accounting['tasks_total'] == count
             and accounting['pipeline_drained'] and accounting['credits_released']
             and not accounting['failed'] and not accounting['cancelled'], 'backend or task failure')
+    require(len(m['tasks']) == count and all(
+        t['status'] == 'completed' and t['evaluations_complete'] is True
+        and type(t['total_evaluations']) is int and t['total_evaluations'] > 0
+        and (t['device_ordinal'] is None if backend == 'cpu' else t['device_ordinal'] == 0)
+        for t in m['tasks']), 'missing task effort or unexpected device')
     if backend == 'cuda':
         require(cfg['resident_mc'] and cfg['ordered_pair_gradients'] and cfg['ptx_source'] == 'rust-bundled'
-                and events[0]['kernel_sha256'] == digest(REPO/'kernels/rust-ptx/fd_cuda_kernels.ptx')
-                and all(t['device_ordinal'] == 0 and t['evaluations_complete'] and t['total_evaluations'] > 0
-                        for t in m['tasks']), 'missing or unexpected CUDA execution')
+                and events[0]['kernel_sha256'] == digest(REPO/'kernels/rust-ptx/fd_cuda_kernels.ptx'),
+                'missing or unexpected CUDA execution')
 
 
 def interrupt(cmd, log, timeout, *, minimum=1):
@@ -513,20 +555,9 @@ def main():
             drains[folder.name] = validate_drain(m, args.count)
         if args.require_wave_history:
             waves[folder.name] = validate_wave_history(m, args.count)
-        require([t['task_id'] for t in m['tasks']] == ids and [t['seed'] for t in m['tasks']] ==
-                [t['seed'] for t in tasks], 'order or seed drift')
-        if args.multi_overlap:
-            require(m['configuration']['verify_overlap_receptors'] == 4 and
-                    [t['receptor'] for t in m['tasks']] == [t['receptor'] for t in tasks], 'wrong receptor policy')
-            if folder == clean:
-                require(m['recovery_profile']['verify_inputs']['count'] == 2 * args.count, 'wrong verification count')
-        require(m['verified_tasks_reused'] == (len(commits) if folder == resumed else 0), 'reuse mismatch')
-        require(events[-1]['kind'] == 'finalized' and collections.Counter(
-                r['task_id'] for r in events if r['kind'] == 'db_commit') == collections.Counter(ids),
-                'duplicate or missing commit')
-        retries = [e['task_id'] for e in events if e['kind'] == 'intent' and e['attempt'] != 1]
-        require(collections.Counter(retries) == collections.Counter(open_ids if folder == resumed else []),
-                'unexpected retry roster')
+        validate_lineage(m, events, before if folder == resumed else [], tasks, args.multi_overlap)
+        if args.multi_overlap and folder == clean:
+            require(m['recovery_profile']['verify_inputs']['count'] == 2 * args.count, 'wrong verification count')
         require(digest(folder/'results.parquet') == m['result_db_sha256'], 'wrong DB digest')
         outputs.append(subprocess.check_output([reader, str(args.count)], cwd=folder))
     # Physical Parquet row groups follow completion order. Require exact logical
@@ -560,9 +591,12 @@ def main():
     run('file-limit', limited, expected=1, limit=True, diagnostic='File too large')
     require(not (limited/'batch_manifest.json').exists(), 'failure appeared finalized')
     shutil.copyfile(limited/'journal.jsonl', out/'limited-prefix.jsonl')
+    limited_before = journal(limited, partial=True)
     run('file-limit-recovery', limited)
     recovered = json.loads((limited/'batch_manifest.json').read_text())
-    validate_execution(recovered, journal(limited), args.backend, args.count)
+    restored_events = journal(limited)
+    validate_execution(recovered, restored_events, args.backend, args.count)
+    validate_lineage(recovered, restored_events, limited_before, tasks, args.multi_overlap)
     if args.require_drain:
         drains[limited.name] = validate_drain(recovered, args.count)
     if args.require_wave_history:

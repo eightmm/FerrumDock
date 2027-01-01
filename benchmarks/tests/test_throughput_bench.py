@@ -69,7 +69,7 @@ if mode != "no_batch":
         "configuration": {"backend": recorded, "cuda_kernels": "k", "cuda_mapping": "warp-per-chain",
                           "device_ordinals": [0]},
         "accounting": {"tasks_total": len(tasks), "completed": len(tasks), "failed": 0, "cancelled": 0},
-        "batches": {"workspace_oom_splits": 2, "workspace_oom_exact_retries": 3} if mode == "oom_split" else {"workspace_oom_splits": 0},
+        "batches": {"workspace_oom_splits": 2, "workspace_oom_exact_retries": 3, "grid_oom_exact_retries": 4} if mode == "oom_split" else {"workspace_oom_splits": 0},
     }))
 '''
 
@@ -187,6 +187,9 @@ os.execvp(sys.argv[4], sys.argv[4:])
             self.assertEqual(row["max_wall_s"], max(row["samples_wall_s"]))
             self.assertGreater(row["peak_rss_mib"], 0)
             self.assertEqual(row["peak_process_vram_mib"], 1234)
+            self.assertEqual(row["workspace_oom_splits"], 0)
+            self.assertEqual(row["workspace_oom_exact_retries"], 0)
+            self.assertEqual(row["grid_oom_exact_retries"], 0)
 
     def test_missing_batch_manifest_fails(self):
         self.assert_failed(self.run_bench("no_batch"))
@@ -225,6 +228,57 @@ os.execvp(sys.argv[4], sys.argv[4:])
         for row in self.summary()["cuda_screen_throughput"]:
             self.assertEqual(row["workspace_oom_splits"], 2 * row["repeats"])
             self.assertEqual(row["workspace_oom_exact_retries"], 3 * row["repeats"])
+            self.assertEqual(row["grid_oom_exact_retries"], 4 * row["repeats"])
+
+    def test_check_screen_validates_required_and_optional_oom_counters(self):
+        import hashlib
+        spec = importlib.util.spec_from_file_location("throughput_bench", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        db = b"PAR1mock" + (4).to_bytes(4, "little") + b"PAR1"
+        digest = hashlib.sha256(db).hexdigest()
+
+        def make_out(batches, include_batches=True):
+            out = self.root / f"check-{abs(hash((include_batches, repr(batches))))}"
+            out.mkdir(exist_ok=True)
+            (out / "batch_summary.tsv").write_text(
+                "task_id\tstatus\tfailure_kind\tbest_reported_score\tmodes_written\n"
+                "task-0000\tcompleted\t\t-1.0\t3\n"
+            )
+            (out / "results.parquet").write_bytes(db)
+            manifest = {
+                "schema_version": "fd-screen-batch-v1",
+                "result_db_sha256": digest,
+                "configuration": {
+                    "backend": "cuda", "cuda_kernels": "k",
+                    "cuda_mapping": "warp-per-chain", "device_ordinals": [0],
+                },
+                "accounting": {"tasks_total": 1, "completed": 1, "failed": 0, "cancelled": 0},
+            }
+            if include_batches:
+                manifest["batches"] = batches
+            (out / "batch_manifest.json").write_text(json.dumps(manifest))
+            return out
+
+        rec = {}
+        module.check_screen(make_out({"workspace_oom_splits": 0}), ["task-0000"], rec)
+        self.assertEqual(rec, {"workspace_oom_splits": 0, "workspace_oom_exact_retries": 0, "grid_oom_exact_retries": 0})
+        rec = {}
+        module.check_screen(
+            make_out({"workspace_oom_splits": 1, "workspace_oom_exact_retries": 2, "grid_oom_exact_retries": 3}),
+            ["task-0000"], rec,
+        )
+        self.assertEqual(rec, {"workspace_oom_splits": 1, "workspace_oom_exact_retries": 2, "grid_oom_exact_retries": 3})
+        with self.assertRaises(ValueError):
+            module.check_screen(make_out(None, include_batches=False), ["task-0000"], {})
+        for invalid in (None, {}):
+            with self.assertRaises(ValueError):
+                module.check_screen(make_out(invalid), ["task-0000"], {})
+        for key in ("workspace_oom_splits", "workspace_oom_exact_retries", "grid_oom_exact_retries"):
+            for value in (None, False, True, -1, 0.0, "0"):
+                batches = {"workspace_oom_splits": 0, key: value}
+                with self.assertRaises(ValueError):
+                    module.check_screen(make_out(batches), ["task-0000"], {})
 
     def test_previous_evidence_is_not_overwritten(self):
         self.out.mkdir()

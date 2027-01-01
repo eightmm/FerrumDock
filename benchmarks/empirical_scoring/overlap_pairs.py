@@ -40,6 +40,19 @@ def validate_receipt(root, size, identity, proof, *, staged=False):
             proof['records_sha256'] == sha(root/'verified.jsonl') and
             all(proof[k] == identity[k] for k in ('binary', 'ptx', 'library')), 'stale verifier receipt')
     report, = proof['reports']
+    # Old receipts may omit the bindings. A verified warm archive must not
+    # silently become a legacy measured-only run if warm/ disappears.
+    if 'warm_batch_verified' in proof or 'warm_batch_sha256' in proof:
+        warm = root/'warm'/'batch_manifest.json'
+        verified = proof.get('warm_batch_verified')
+        require((verified is True and warm.is_file() and proof.get('warm_batch_sha256') == sha(warm)) or
+                (verified is False and not staged and 'warm_batch_sha256' in proof and
+                 proof['warm_batch_sha256'] is None and not warm.parent.exists()),
+                'missing or changed warm batch receipt')
+    if 'batch_sha256' in report:
+        measured = root/str(size)/'batch_manifest.json'
+        require(measured.is_file() and report['batch_sha256'] == sha(measured),
+                'missing or changed measured batch receipt')
     # Historical reports predate explicit recovery opt-in. A present flag
     # must be a literal false, and no reported recovery can qualify as fresh.
     for source in (proof, report):
