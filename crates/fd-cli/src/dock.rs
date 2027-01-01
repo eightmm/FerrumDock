@@ -11893,7 +11893,11 @@ fn admit_final_currents(
 ) -> usize {
     let original_len = pool.len();
     for (chain_id, snapshot) in chains.iter().enumerate() {
-        if snapshot.state.initialized != 1 {
+        // Final-only admission assigns IDs only to feasible poses. Reject a
+        // failed device check before allocating and rebuilding FP64 geometry;
+        // survivors still need the independent host check below.
+        let device_feasible = snapshot.state.cur_max_box_violation <= tolerance;
+        if snapshot.state.initialized != 1 || !device_feasible {
             continue;
         }
         let id = first_id + (pool.len() - original_len) as u64;

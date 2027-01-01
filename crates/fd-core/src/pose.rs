@@ -1785,13 +1785,60 @@ mod fragment_tree_tests {
     }
 
     #[test]
-    fn singular_axis_errors_match_the_reference_path() {
+    fn ancestor_rotation_can_collapse_a_valid_descendant_axis() {
+        // At 2^56 the two unit-separated endpoints round to the same point
+        // after rotation about the distant z axis, in both implementations.
+        let far = 2.0_f64.powi(56);
+        let k = MolecularKinematics::new(
+            vec![
+                Vec3::new(far, 0.0, -1.0),
+                Vec3::new(far, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            ],
+            Vec3::ZERO,
+            vec![
+                TorsionJoint {
+                    parent_atom: 0,
+                    child_atom: 1,
+                    moving_atoms: vec![2, 3, 4],
+                },
+                TorsionJoint {
+                    parent_atom: 2,
+                    child_atom: 3,
+                    moving_atoms: vec![4],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(k.tree.is_some());
+        let mut pose = Pose {
+            translation: Vec3::ZERO,
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![PI / 2.0, 0.0],
+        };
+        let mut out = [Vec3::ZERO; 5];
+        k.apply_pose(&pose, &mut out).unwrap();
+        assert_eq!(out[2], out[3]);
+        pose.torsions[1] = 0.5;
+        assert!(matches!(
+            k.apply_pose(&pose, &mut out),
+            Err(EvalError::SingularGeometry(_))
+        ));
+        assert!(matches!(
+            k.apply_pose_reference(&pose, &mut out),
+            Err(EvalError::SingularGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn nonfinite_torsion_and_singular_projection_match_the_reference_path() {
         let mut rng = Lcg(9);
         let k = random_molecule(&mut rng, 12, 1.0, true);
         let pose = random_pose(&mut rng, &k, 0);
         let n = k.reference_coords.len();
         let mut out = vec![Vec3::ZERO; n];
-        // Collapse the axis of the last joint after its ancestors act.
         let mut bad = pose.clone();
         bad.torsions[0] = f64::NAN;
         assert!(k.apply_pose(&bad, &mut out).is_err());

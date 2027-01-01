@@ -4044,11 +4044,14 @@ fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
     // Final-only admission reads current positions without changing ordinary IDs or accounting.
     let mut merged = pools[0].clone();
     let ordinary = merged.clone();
-    let mut finals = vec![c1.chains[0].clone(); 5];
+    let mut finals = vec![c1.chains[0].clone(); 7];
+    finals[0].state.cur_max_box_violation = 1e-4;
     finals[1].state.initialized = 2;
     finals[2].state.cur_max_box_violation = 1.;
     finals[3].cur_pose.translation[0] = 1000.;
     finals[4].cur_pose.translation[0] = -3.5;
+    finals[5].state.cur_max_box_violation = f32::NAN;
+    finals[6].state.cur_max_box_violation = 1e-4_f32.next_up();
     let first_id = next_ids[0];
     let added = admit_final_currents(tasks[0], &finals, pivot, 1e-4, first_id, &mut merged);
     assert_eq!(added, 2);

@@ -417,6 +417,22 @@ were 1,987 MHz stock and 2,025 MHz candidate. These are two pairs on a
 repeated roster, not independent panels or a kernel-only speedup. Worker
 overlap was not established for BA. Keep the default kernel unchanged.
 
+`finite-pose1` / `finite-real1`: retain the exact CPU tree's separate
+finite-coordinate check. Compared fused checks, a fused branch-free check
+and a branch-free separate fold on 30 synthetic trees and the first 1,000
+prepared trees × 64 generated poses. All XYZ bits matched. Across two
+10-pair passes on the prepared trees, fused elapsed changes were −0.18%
+and −0.86% overall but +0.79% and +0.53% for ≥8 torsions. The branch-free
+fusion changed overall time by −0.08% and −0.22%; the separate fold by
++0.34% and +0.52%. Same-code control: +0.85% and −0.04%. No compelling
+win. Timings exclude pose allocation and screening.
+
+In the opt-in final-current admission path, skip geometry reconstruction
+when the device violation already fails the tolerance check. Keep the host
+feasibility check for survivors. Ordinary extraction still consumes IDs
+for infeasible snapshots and is unchanged. No wall-time claim for this
+shortcut.
+
 `half-live1` / `half-proof1`: **reject the additional midpoint check**.
 After the `tight-live1` pre-pair test, check at half the tiles (rounded up)
 for 97–1024 pairs. The 1k diagnostic matched the reference and counted

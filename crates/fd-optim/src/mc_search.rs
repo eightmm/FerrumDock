@@ -592,6 +592,11 @@ impl SearchBoxBounds {
     pub fn max_violation(&self, coords: &[Vec3]) -> f64 {
         let min_c = self.min_corner();
         let max_c = self.max_corner();
+        // Finite center and size can still overflow a corner. In that case
+        // an infinity could compare inside, so validate before the fast path.
+        if (!min_c.is_finite() || !max_c.is_finite()) && coords.iter().any(|x| !x.is_finite()) {
+            return f64::INFINITY;
+        }
         let mut max_v = 0.0_f64;
         for &x in coords {
             // Comparing against finite bounds rejects NaN/Inf as well, so
@@ -2508,6 +2513,23 @@ mod tests {
     use fd_core::{MolecularKinematics, TorsionJoint};
     use fd_scoring::{MolecularSystem, SearchBox, VinaPairScorer, XsSiteTemplate};
     use std::cell::Cell;
+
+    #[test]
+    fn overflowing_box_corners_never_admit_infinite_coordinates() {
+        for sign in [1.0, -1.0] {
+            let center = Vec3::new(sign * 1.5e308, 0.0, 0.0);
+            let bounds = SearchBoxBounds::new(center, Vec3::new(1.5e308, 2.0, 2.0)).unwrap();
+            assert_eq!(bounds.max_violation(&[center]), 0.0);
+            let outside = Vec3::new(center.x, 4.0, 0.0);
+            assert_eq!(bounds.max_violation(&[outside]), 3.0);
+            for x in [sign * f64::INFINITY, f64::NAN] {
+                assert_eq!(
+                    bounds.max_violation(&[outside, Vec3::new(x, 0.0, 0.0)]),
+                    f64::INFINITY
+                );
+            }
+        }
+    }
 
     struct MolecularTestEvaluator {
         system: MolecularSystem,
