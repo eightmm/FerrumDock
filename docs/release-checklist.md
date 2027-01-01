@@ -183,6 +183,18 @@ from untracked-only dirtiness, but does not snapshot the source or exclude
 transient changes. Archive smoke checks the new fields when present; these
 checks establish consistency, not publisher authenticity.
 
+`portable-source2` repeated the same-host build at `3aab0f2c`: two byte-identical
+6,282,204-byte internal archives (`3a67b3d6e885dfd6d7872e82fcbd4aeaf3daa0c382527b6a388f5ffa717389a9`),
+with `dirty=true`, `tracked_modified=false`. Driver-free CPU and explicit
+CUDA-failure checks passed on both. The same exact package passed
+`portable-driver4`: a read-only Bubblewrap root with empty PATH, no network,
+no CUDA Toolkit or compiler, and only the needed host libraries, NVIDIA driver
+libraries and assigned device nodes mounted. Driver `580.196.07` on one
+Blackwell device loaded bundled PTX and passed `doctor --backend cuda --smoke`;
+CPU doctor did not probe the mounted driver. This is a same-host numerical
+pair smoke, not full scientific or operational conformance, minimum OS/device
+qualification, second-host reproducibility, or authorization to publish.
+
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared
 3ptb reference checks and adds a stripped executable, build provenance,
