@@ -15,7 +15,7 @@ from overlap_pilot import stages as pilot_stages
 from cpu_cache_pairs import paired
 from recovery_wave import by_task, private_receptors, validate_drain, validate_execution
 from recover_scale import prefix
-from soak_report import matched_plans, memory, progress_counts
+from soak_report import matched_plans, memory, peak_rss, progress_counts
 from speed55 import check_clean_batches, signature
 from activity_report import reduce_activity
 from scale_wave import assign_receptors, execution_flags, journal_check, verify_readback, soak_steps
@@ -444,6 +444,32 @@ class WaveControls(unittest.TestCase):
         for bad in (rows[2:], rows[::-1], rows + rows[-1:], [dict(rows[0], elapsed_s='nan')] + rows[1:]):
             with self.assertRaises(ValueError):
                 memory(bad, 20)
+
+    def test_soak_rejects_sparse_process_memory_even_with_readings_in_each_decile(self):
+        sparse = [dict(elapsed_s=str(i + 10), rss_kib='1024', vram_mib='900')
+                  for i in range(0, 300, 30)]
+        with self.assertRaisesRegex(ValueError, 'memory sample gap'):
+            memory(sparse, 300)
+        dense = [dict(elapsed_s=str(i + 0.5), rss_kib='1024', vram_mib='900')
+                 for i in range(300)]
+        for key in ('rss_kib', 'vram_mib'):
+            for gap in (range(17), range(100, 117), range(283, 300)):
+                with self.subTest(key=key, gap=gap):
+                    rows = [dict(row, **{key: ''}) if i in gap else row for i, row in enumerate(dense)]
+                    with self.assertRaisesRegex(ValueError, 'memory sample gap'):
+                        memory(rows, 300)
+            rows = [dict(row, **{key: ''}) if i in range(100, 114) else row for i, row in enumerate(dense)]
+            self.assertEqual(memory(rows, 300)[1], 1)
+
+    def test_soak_peak_rss_must_equal_hash_bound_receipt(self):
+        verified = dict(peak_rss_mib=620.5)
+        self.assertEqual(peak_rss(verified.copy(), verified), 620.5)
+        for attempt in ({}, dict(peak_rss_mib=621), dict(peak_rss_mib='620.5')):
+            with self.assertRaisesRegex(ValueError, 'GNU time RSS receipt drift'):
+                peak_rss(attempt, verified)
+        for invalid in (True, 0, -1, float('inf'), float('nan')):
+            with self.assertRaisesRegex(ValueError, 'GNU time RSS receipt drift'):
+                peak_rss(dict(peak_rss_mib=invalid), dict(peak_rss_mib=invalid))
 
     def test_soak_progress_requires_clean_endpoints(self):
         lines = [f'progress {i}/100 completed={i} failed=0 reused=0 eta_s=unknown' for i in (0, 50, 100)]

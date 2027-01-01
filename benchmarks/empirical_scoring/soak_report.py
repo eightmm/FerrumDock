@@ -13,6 +13,10 @@ from verify_scale import check_oom_counters, check_warm_batch
 from overlap_pairs import telemetry, validate_receipt
 from scale_wave import execution_flags, journal_check, require, sha, soak_steps, summarize
 
+# The sampler waits one second between samples and permits a ten-second
+# nvidia-smi timeout. Allow scheduling slack, but not an unobserved interval.
+MAX_MEMORY_GAP_S = 15
+
 
 def progress_counts(lines, size):
     counts = []
@@ -32,13 +36,19 @@ def memory(rows, elapsed):
     require(math.isfinite(elapsed) and elapsed > 0, 'invalid duration')
     bins = [[] for _ in range(10)]
     previous = gap = 0
+    last_valid = [0., 0.]
     for row in rows:
         t = float(row['elapsed_s'])
         require(previous < t <= elapsed + 1, 'bad sample time')
         gap, previous = max(gap, t-previous), t
         rss, vram = (int(row[k]) if row[k] else None for k in ('rss_kib', 'vram_mib'))
         require(all(x is None or x > 0 for x in (rss, vram)), 'invalid memory sample')
+        for j, value in enumerate((rss, vram)):
+            if value is not None:
+                require(t - last_valid[j] <= MAX_MEMORY_GAP_S, 'process memory sample gap')
+                last_valid[j] = t
         bins[min(9, int(10*t/elapsed))].append((rss, vram))
+    require(all(elapsed - t <= MAX_MEMORY_GAP_S for t in last_valid), 'process memory sample gap at exit')
     windows = []
     for i, group in enumerate(bins):
         record = dict(decile=i+1, start_s=i*elapsed/10, end_s=(i+1)*elapsed/10, samples=len(group))
@@ -50,6 +60,14 @@ def memory(rows, elapsed):
             record[name+'_max_mib'] = max(values)
         windows.append(record)
     return windows, max(gap, elapsed-previous)
+
+
+def peak_rss(attempt, verified):
+    peak = verified['peak_rss_mib']
+    require(type(peak) in (int, float) and math.isfinite(peak) and peak > 0 and
+            type(attempt.get('peak_rss_mib')) in (int, float) and
+            peak == attempt['peak_rss_mib'], 'GNU time RSS receipt drift')
+    return peak
 
 
 def audit(root, proof):
@@ -94,11 +112,12 @@ def audit(root, proof):
     with trace.open() as f:
         windows, gap = memory(csv.DictReader(f, delimiter='\t'), elapsed)
     require(sum(w['samples']-w['vram_missing'] for w in windows) == attempt['vram_samples'] and
-            max(w['vram_max_mib'] for w in windows) == attempt['peak_process_vram_mib'], 'VRAM trace drift')
+            max(w['vram_max_mib'] for w in windows) == attempt['peak_process_vram_mib'] ==
+            rec['peak_process_vram_mib'], 'VRAM trace drift')
     return windows, dict(hours_requested=hours, wall_s=elapsed, steps=steps, identity=identity, effort=effort,
         accounting=batch['accounting'], verification=batch['recovery_profile']['verify_inputs'],
         peak_open=rec['peak_open'], cache=rec['cache'], batches=rec['batches'], progress_reports=len(counts),
-        gnu_time_peak_rss_mib=attempt['peak_rss_mib'], max_sample_gap_s=gap, trace_sha256=sha(trace),
+        gnu_time_peak_rss_mib=peak_rss(attempt, rec), max_sample_gap_s=gap, trace_sha256=sha(trace),
         proof_sha256=sha(proof), device=telemetry(root,size), lease_and_wait_qualified=False)
 
 

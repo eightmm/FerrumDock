@@ -353,6 +353,17 @@ operands were not independently observed. It does not explain the earlier
 stock-only differences or establish deterministic CUDA execution. No
 product kernel change.
 
+The next diagnostic (`atomic-operands-proof2`) added separate digests for
+initial grid gradients and pair operands. The deliberate post-fold bit
+flip changed the gradient digest without changing either operand digest,
+and the conservation check caught it. One of 48 stock pairs diverged in
+its final snapshot; none of the 48 instrumented pairs did. The latter
+checked 49,167,750 reported evaluations, with no natural nonzero residue.
+The stock divergence has no operand trace, so this run does not identify
+its cause. The first offline check stopped on an undefined constant; the
+reported result is the corrected replay of identical raw captures, not a
+new device run.
+
 ## Recovery and isolated controls (2027-01-01)
 
 `grid-idle-live2` injected an allocation code 2 before the third regular
@@ -1217,6 +1228,19 @@ matched stored output and effort. At 1k, medians fell 50.93 → 49.34 tasks/s
 1,991 MHz on a shared GPU, unlike the isolated-kernel comparison. This is
 not clock-controlled attribution, but shows no end-to-end improvement in
 this workload, so do not expand or adopt it. No bundle change.
+
+`stage-slim-live1` tested a different cache site: the aligned global
+scalar pair-derivative scratch, comparing the private `wide_base` raw
+path with explicit WB-store/CA-load and CG-store/CG-load wrappers. The
+matched wrappers preserve coherent reads and writes, stage pitch and
+allocation, warp fences and arithmetic. Static sm_75/89/120 build gates
+passed; checked edge cases and the full-chain snapshot/effort signature
+matched across the 432 fixture/seed rows. In twelve balanced Blackwell
+trios, median paired single-stream kernel time was **+0.42%**
+[+0.21%, +0.62%] and **+0.68%** [+0.62%, +0.76%], respectively, neither
+faster in any trio. This does not measure screen wall or justify larger
+runs. The earlier branch-guarded form failed the portable static gate
+and was not run. No bundle change.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
@@ -2443,6 +2467,38 @@ sampled peak 763.13 MiB. Device-wide median utilization 100% on shared
 hardware is not process occupancy. The duration and result audit passed;
 no per-wave lease evidence, no leak conclusion and no comparison to the
 15-step throughput gate. Not a qualification of the current checkout.
+
+Current-code one-hour lane, `soak-main-1h1` (`57464d0f`, clean tracked
+build and stock bundled PTX): 100,000 distinct tasks, four receptors,
+ordered OPT00 **1,024 × 24 × 128**, 3,804.488 s, **26.285 tasks/s**
+(38.045 amortized ms/task), 318,736,783,048 reported evaluations and
+300,000 published poses. No task failures, cancellations or reported OOM
+recoveries; two input checks per task, four grid misses, 344 row groups,
+and a verified final drain and DB. Only 101,243,596 of 102,400,000 requested
+chains completed, with 131,214,043 failed local solves. Sampled per-process
+VRAM decile medians 744–756 MiB and peak 860 MiB; RSS decile medians rose
+350.93 → 514.61 MiB, with a sampled peak of 547.88 MiB and a GNU time
+peak of 620.46 MiB at an unrecorded point in the run. Whole shared GPU
+median 83,281 MiB is not process memory. This passes the duration and output audit
+on one Blackwell; it is neither a 15-proposal rate, a leak-freedom claim,
+a per-wave lease/wait qualification, physical OOM recovery, nor multi-GPU
+coverage. Local receipt `soak-main-proof1` / `soak-main-report1`.
+The 15-vs-24 proposal accounting replay (`soak-effort-bridge1`) ties both
+Parquet digests to the identical roster and checks all 100,000 ids for the
+same input records, seeds, and initialized chain counts. The 24-proposal run
+records more evaluations on every task: 114,269,331,873 additional calls
+(55.89%) and 911,192,364 additional proposals overall. This is not a
+trajectory-prefix check or a matched-effort speed comparison.
+
+The predeclared `aa10-jg-live2` 10k A/A check ran the same private
+`joint_guard` binary with the same 15-proposal workload twice: **49.322 vs
+48.551 tasks/s** (20.275 vs 20.597 amortized ms/task). Both verified the same
+30,000 poses and 20,447,882,825 evaluations. The second run was 1.56% lower,
+beyond the predeclared 1% gate; two other compute contexts were present
+before and after. This single pair shows timing variation in this shared
+setting, not a variance bound or performance regression. No 100k expansion
+on the strength of this repeat. The preceding A/A launch failed before CUDA
+because of a harness filename error; its failure record was retained.
 
 ## Measured controls, 2026-12-27
 
