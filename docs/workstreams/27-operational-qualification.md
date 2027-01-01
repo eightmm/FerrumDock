@@ -197,7 +197,9 @@ auditable evidence when its producer and preserved original files are trusted.
 
 For sustained rows the validator also checks available native scheduler
 receipts in the hashed batch manifest. Drain maxima must be complete and zero.
-If any scheduler field is present, require the complete native receipt. Each
+If any scheduler field is present, require the complete native receipt.
+This includes `ready_wait_attempts`, `max_ready_wait_ms` and `ready_wait_reason`
+even if all `scheduler_*` fields are absent. Each
 owner/window has a constant task count and live samples cross successive
 terminal intervals (bursts can skip intervals). An exit drains its segment;
 the next segment starts a new ledger and clock. Cross-check the newest 512

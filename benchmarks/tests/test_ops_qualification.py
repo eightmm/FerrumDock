@@ -615,6 +615,13 @@ class EvidenceTest(unittest.TestCase):
             partial = {k: v for k, v in batch.items() if k != key}
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"missing {key}"):
                 ops.validate_native_waves(partial, 3, {0})
+        # Stripping the entire scheduler_* namespace must not turn residual
+        # ready-queue telemetry into an unprofiled run.
+        for partial in (dict(ready_wait_attempts=3), dict(max_ready_wait_ms=5.0),
+                        dict(ready_wait_attempts=0, max_ready_wait_ms=None, accounting=dict(completed=3)),
+                        dict(ready_wait_reason="no-dispatched-attempts")):
+            with self.subTest(partial=partial), self.assertRaisesRegex(ValueError, "incomplete native scheduler"):
+                ops.validate_native_waves(partial, 3, {0})
         for key in ops.WAVE_SAMPLE_FIELDS:
             sample = self.wave_sample("exit", 3)
             del sample[key]

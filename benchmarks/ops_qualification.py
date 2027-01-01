@@ -456,7 +456,8 @@ def validate_native_waves(batch, planned, gpu=None, *, wait_limit=None, wall_ms=
         require(reused <= planned, "verified_tasks_reused exceeds planned tasks")
     scheduled = planned - reused - _unlaunched_tasks(batch, gpu)
     require(scheduled >= 0, "unlaunched device failures exceed planned tasks")
-    enveloped = any(key.startswith("scheduler_") for key in batch)
+    enveloped = any(key.startswith("scheduler_") or key in SCHEDULER_FIELDS or key == "ready_wait_reason"
+                    for key in batch)
     if enveloped:
         for key in SCHEDULER_FIELDS:
             require(key in batch, f"incomplete native scheduler envelope: missing {key}")
@@ -478,13 +479,10 @@ def validate_native_waves(batch, planned, gpu=None, *, wait_limit=None, wall_ms=
         require(drain is None, "non-null scheduler_drain_max with empty scheduler_wave_history")
 
     top_wait = None
-    has_attempts = "ready_wait_attempts" in batch
-    has_wait = "max_ready_wait_ms" in batch
-    top_attempts = integer(batch["ready_wait_attempts"], "ready_wait_attempts") if has_attempts else None
-    if has_wait and batch["max_ready_wait_ms"] is not None:
+    top_attempts = integer(batch["ready_wait_attempts"], "ready_wait_attempts") if enveloped else None
+    if enveloped and batch["max_ready_wait_ms"] is not None:
         top_wait = number(batch["max_ready_wait_ms"], "native max_ready_wait_ms")
-        if has_attempts:
-            require(top_attempts > 0, "native max_ready_wait_ms present with zero ready_wait_attempts")
+        require(top_attempts > 0, "native max_ready_wait_ms present with zero ready_wait_attempts")
         if wait_limit is not None:
             require(top_wait <= wait_limit, "native max_ready_wait_ms exceeds ready queue starvation bound")
         if wall_ms is not None:
@@ -492,7 +490,7 @@ def validate_native_waves(batch, planned, gpu=None, *, wait_limit=None, wall_ms=
         if max_wave_wait is not None:
             require(top_wait <= max_wave_wait,
                     "native max_ready_wait_ms exceeds reported sustained wave waits")
-    elif has_attempts and top_attempts > 0 and has_wait:
+    elif enveloped and top_attempts > 0:
         require(False, "native max_ready_wait_ms is null with positive ready_wait_attempts")
 
     # Owners and task windows are concatenated: live samples, then that segment's exit.
