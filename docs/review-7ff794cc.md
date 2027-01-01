@@ -56,6 +56,20 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   Historical `trace54-1` retained 378 divergent chains out of 432;
   `trace139-jan1` separately passed the new prefix checks on 1,112 chains
   and 50,093 events. Digest syntax does not authenticate a retired binary.
+- P0-05 sparse checkpoint pilot (2027-01-01): `trace139-coverage2` replayed
+  the previous prefix receipts and quantified actual coverage: 17,792 of
+  25,415,880 proposals (0.0700%) and 2,174,181 of 1,237,801,853 search calls
+  (0.1756%). New private C++/Rust observers retain the first 16 proposals,
+  emitting Hunt only at zero-based steps 16, 32, 64, … and the final step.
+  `strict_checkpoints.py` checks the observed prefix, mark count and order,
+  bounded call progression and both engines' **per-chain** totals (a
+  compensating cross-chain error is not parity). The pinned observer order
+  assigns the step numbers; the trace lines alone do not prove them.
+  `mark139-probe-proof1` independently matched eight chains, 347 prefix
+  events, 88 suffix marks and 3,112,542 calls per engine on one target.
+  Both serialized outputs were unchanged. This does not compare substeps
+  between marks or change the CPU reference search. No upstream source or
+  binary is published.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
