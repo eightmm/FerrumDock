@@ -4266,6 +4266,35 @@ fn journal_commits(dir: &Path) -> usize {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn noncanonical_history_does_not_take_the_publication_lock() {
+    let _guard = journal::JOURNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for db in [false, true] {
+        let tmp = Scratch::new("fd-noncanonical-history");
+        let (cfg, tasks) = journaled_wave(&tmp.0, 1, db);
+        assert!(!cfg.canonical_results);
+        let shared = Arc::clone(cfg.journal.as_ref().unwrap());
+        // Poisoning makes an unintended lock fail immediately instead of hanging.
+        assert!(std::thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            panic!("poison the publication lock");
+        })
+        .join()
+        .is_err());
+        assert!(screen_journal::prior_attempts(&cfg, &tasks[0])
+            .unwrap()
+            .is_empty());
+        // Actual journal operations must still fail closed.
+        assert_eq!(
+            screen_journal::intent(&cfg, &tasks[0]).unwrap_err(),
+            exec_err("screen journal coordinator failed")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn resume_keeps_unstarted_device_work_pending_and_reuses_completed_shards() {
     let _guard = journal::JOURNAL_TEST_LOCK
         .lock()

@@ -577,6 +577,11 @@ pub(super) fn prior_attempts(
     cfg: &ScreenArgs,
     def: &TaskDef,
 ) -> Result<Vec<Option<u64>>, (u8, String)> {
+    // Only canonical rows need history. Avoid contending with publication
+    // for an empty result; actual journal operations still take the lock.
+    if !cfg.canonical_results {
+        return Ok(Vec::new());
+    }
     match &cfg.journal {
         Some(shared) => {
             let journal = lock(shared)?;
