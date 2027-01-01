@@ -77,11 +77,14 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
     (root / 'box').write_text(json.dumps(dict(center=[0]*3, size=[20]*3)))
     (root / '1.json').write_text(json.dumps(dict(tasks=[task])))
 
+    warm_entry = dict(name='warm') if warm_record is None else dict(warm_record)
     if include_warm:
         warm = root / 'warm'
         warm.mkdir()
         warm_batch = (dict(configuration=batch_config(staged_warm), batches=dict(workspace_oom_splits=0))
-                      if warm_batch_override is None else warm_batch_override)
+                      if warm_batch_override is None else dict(warm_batch_override))
+        (warm / 'results.parquet').write_bytes(b'warm fixture')
+        warm_batch['result_db_sha256'] = warm_entry['result_sha256'] = verify_scale.digest(warm / 'results.parquet')
         (warm / 'batch_manifest.json').write_text(json.dumps(warm_batch))
 
     folder = root / '1'
@@ -92,7 +95,6 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
                   result_sha256=verify_scale.digest(db))
     if measured_record_batches is not None:
         record['batches'] = measured_record_batches
-    warm_entry = dict(name='warm') if warm_record is None else warm_record
     (root / 'verified.jsonl').write_text(json.dumps(warm_entry) + '\n' + json.dumps(record))
 
     row = result_row(STAGED if staged_measured else ORDERED)
@@ -148,6 +150,48 @@ class VerifyScaleWorkspace(unittest.TestCase):
             with patch.object(verify_scale, 'verify', side_effect=replace_after_verification):
                 report = run_cli(root, *args)
             self.assertEqual((report['plan_sha256'], report['records_sha256']), expected)
+
+    def test_warm_result_digest_binds_batch_record_and_parquet(self):
+        # None removes the field; 'same' leaves the fixture's matching value.
+        for label, batch_value, record_value, db, error in (
+                ('produced', 'same', 'same', 'same', None),
+                ('db_not_archived', 'same', 'same', None, None),
+                ('record_drift', 'same', '0'*64, 'same', 'differs from verified record'),
+                ('batch_drift', '0'*64, 'same', None, 'differs from verified record'),
+                ('record_missing', 'same', None, 'same', 'differs from verified record'),
+                ('batch_missing', None, 'same', 'same', 'differs from verified record'),
+                ('both_missing', None, None, None, 'differs from verified record'),
+                ('both_malformed', 'x'*64, 'x'*64, None, 'differs from verified record'),
+                ('db_changed', 'same', 'same', b'changed', 'bad warm Parquet digest'),
+                ('manifests_agree_db_differs', '0'*64, '0'*64, 'same', 'bad warm Parquet digest')):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(root)
+                manifest = root/'warm/batch_manifest.json'
+                records = root/'verified.jsonl'
+                batch = json.loads(manifest.read_text())
+                entries = [json.loads(line) for line in records.read_text().splitlines()]
+                for target, field, value in ((batch, 'result_db_sha256', batch_value),
+                                             (entries[0], 'result_sha256', record_value)):
+                    if value is None:
+                        del target[field]
+                    elif value != 'same':
+                        target[field] = value
+                manifest.write_text(json.dumps(batch))
+                records.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+                if db is None:
+                    (root/'warm/results.parquet').unlink()
+                elif db != 'same':
+                    (root/'warm/results.parquet').write_bytes(db)
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        run_cli(root, *args)
+                    self.assertFalse((root/'report.json').exists())
+                else:
+                    report = run_cli(root, *args)
+                    self.assertIs(report['warm_batch_verified'], True)
+                    self.assertEqual(report['warm_db_sha256'],
+                                     None if db is None else entries[0]['result_sha256'])
 
     def test_report_active_torsions_and_shortfall_from_cross_checked_rows(self):
         with tempfile.TemporaryDirectory() as tmp:

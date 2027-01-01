@@ -775,6 +775,16 @@ accounted for 66.31% of all evaluations below eight active torsions and
 does not show that any of that work can be skipped safely, or that other
 inputs cannot fail earlier or later in the evaluator.
 
+`hshuffle1` and `hshuffle2` tested Hessian-update operand shuffles for
+up to 32 dimensions against the isolated `joint_guard` PTX (73116441…).
+CUDA 13.2 ptxas reported increased entry stack and spill stores/loads for
+all three variants on sm_75, sm_89 and sm_120. On sm_120 the baseline
+456/404/1088 bytes became 464/412/1104 (`hshuffle`), 464/412/1096
+(`h32`) and 472/412/1096 (`hstep`), all at 128 registers. These are
+compiler reports, not measured traffic. None passed the no-increase gate;
+no device timing or product change. Evidence: `hshuffle-audit1` and
+`hshuffle-audit2`.
+
 `pre1-live1` tested a standalone early pair rejection probe on four fixtures.
 Kernel median 497.14 → 476.11 ms, paired −4.20% [−4.33, −4.17], 10/10
 faster. Snapshots, effort and edge checks passed, but the offline resource
@@ -1200,6 +1210,14 @@ omit policy columns, but any declared policy is still checked. This
 checks record consistency, not which instructions ran on the device.
 `policy150-1` replayed the same 150 measured databases (1,320,000 rows)
 through these checks offline. Warmups were not included in this replay.
+
+Separately, the scale verifier CLI binds a retained warm batch manifest's
+result digest to the warm record in `verified.jsonl`. When the warm DB is
+present, the report's `warm_db_sha256` contains its independently checked
+digest. A null value means no DB was hashed, even if `warm_batch_verified`
+is true. Ordinary legacy archives without `warm/` remain supported.
+The 20 `Overlap1-ABBA1` warm DBs matched both digests offline. This does
+not validate warm rows or change `compare_overlap` / `soak_report`.
 
 ### Fresh screens versus recovery evidence
 

@@ -133,7 +133,8 @@ def check_batch_mapping(batch, expect_staged_opt00_workspace):
     require(config.get('cuda_mapping') == mapping, 'wrong batch cuda_mapping')
 
 
-def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_oom_recovery=False):
+def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_oom_recovery=False,
+                     bind_result=False):
     require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
     require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
     warm_dir = root / 'warm'
@@ -156,6 +157,11 @@ def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_
     batch = json.loads(data)
     check_batch_mapping(batch, expect_staged_opt00_workspace)
     check_oom_counters(batch, record=record, allow_oom_recovery=allow_oom_recovery)
+    if bind_result:
+        result = batch.get('result_db_sha256')
+        require(isinstance(result, str) and re.fullmatch('[0-9a-f]{64}', result) and
+                isinstance(record, dict) and result == record.get('result_sha256'),
+                'warm result digest differs from verified record')
     return hashlib.sha256(data).hexdigest()
 
 
@@ -464,7 +470,15 @@ def main(argv=None):
     if isinstance(records[0], dict) and isinstance(records[0].get('batches'), dict):
         require(STAGED_OVERRIDE not in records[0]['batches'], 'misplaced staged_opt00_workspace in warm record')
     warm_digest = check_warm_batch(args.root, args.expect_staged_opt00_workspace, record=records[0],
-                                   allow_oom_recovery=args.allow_oom_recovery)
+                                   allow_oom_recovery=args.allow_oom_recovery, bind_result=True)
+    warm_db_digest = None
+    if warm_digest is not None:
+        path = args.root / 'warm' / 'results.parquet'
+        # An archived manifest alone is not evidence of hashing the actual DB.
+        if path.exists() or path.is_symlink():
+            require(path.is_file(), 'invalid warm Parquet file')
+            warm_db_digest = digest(path)
+            require(warm_db_digest == records[0]['result_sha256'], 'bad warm Parquet digest')
     if args.source:
         require(digest(args.source) == plan['source'], 'source hash mismatch')
         source = json.loads(args.source.read_text())['tasks']
@@ -491,6 +505,7 @@ def main(argv=None):
                                oom_recovery_allowed=args.allow_oom_recovery,
                                expect_staged_opt00_workspace=args.expect_staged_opt00_workspace,
                                warm_batch_verified=warm_digest is not None, warm_batch_sha256=warm_digest,
+                               warm_db_sha256=warm_db_digest,
                                expected_revision=args.expected_revision,
                                plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
                                records_sha256=hashlib.sha256(record_bytes).hexdigest()))
