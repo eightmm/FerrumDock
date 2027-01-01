@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'empirical_scoring'))
+import scale_wave
 import verify_scale
 
 
@@ -21,11 +22,11 @@ def batch_config(staged):
     return config
 
 
-def result_row(mapping):
+def result_row(mapping, stored_modes=3):
     poses = [dict(rank=i, candidate_id=i, chain_id=i, proposal_index=0, reported_score=-4 + i)
-             for i in range(1, 4)]
+             for i in range(1, stored_modes + 1)]
     scores = 'rank\tcandidate_id\tchain_id\tproposal_index\treported_score\n'
-    scores += ''.join(f'{i}\t{i}\t{i}\t0\t{i-4}\n' for i in range(1, 4))
+    scores += ''.join(f'{i}\t{i}\t{i}\t0\t{i-4}\n' for i in range(1, stored_modes + 1))
     files = {'poses.sdf': 'sdf', 'poses.pdbqt': 'pdbqt', 'scores.tsv': scores}
     manifest = dict(
         status='completed', exit_code=0, poses=poses,
@@ -41,10 +42,28 @@ def result_row(mapping):
         effort=dict(chains_requested=1024, chains_completed=1023, mc_proposals_requested=15360,
                     mc_proposals_completed=15345, total_local_solves=16372, energy_only_evaluations=0,
                     converged_local_solves=0, truncated_local_solves=16368, failed_local_solves=4,
-                    num_modes_requested=9, num_modes_written=3, total_evaluations=20000))
+                    num_modes_requested=9, num_modes_written=stored_modes, total_evaluations=20000))
     return dict(task_id='t', status='completed', failure_kind=None, best_score=-3,
-                modes_written=3, total_evaluations=20000, manifest_json=json.dumps(manifest),
+                modes_written=stored_modes, total_evaluations=20000, manifest_json=json.dumps(manifest),
                 poses_sdf=files['poses.sdf'], poses_pdbqt=files['poses.pdbqt'], scores_tsv=scores)
+
+
+def summarize_fixture(stored_modes=3):
+    tasks = [dict(task_id='t', seed=7, ligand_row=0, receptor='rec.fdmol')]
+    manifest = dict(
+        accounting=dict(pipeline_drained=True, credits_released=True,
+                        tasks_total=1, completed=1, failed=0, cancelled=0),
+        verified_tasks_reused=0,
+        configuration=dict(backend='cuda', ptx_source='rust-bundled',
+                           ordered_pair_gradients=True, resident_mc=True,
+                           store_modes=stored_modes),
+        recovery_profile=dict(verify_inputs=dict(count=2)),
+        tasks=[dict(task_id='t', receptor='rec.fdmol', ligand='lib#row=0', seed=7,
+                    status='completed', evaluations_complete=True, device_ordinal=0,
+                    total_evaluations=20000, modes_written=stored_modes,
+                    ligand_atoms=20, torsions=4, total_ms=12.5)],
+    )
+    return manifest, tasks
 
 
 ORDINARY_FLAGS = ['--backend', 'cuda', '--resident-mc', '--ordered-pair-gradients', '--optimizer', 'opt00']
@@ -946,3 +965,148 @@ class VerifyScaleWorkspace(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     run_cli(root, *args)
                 self.assertFalse((root / 'report.json').exists())
+
+    def test_validate_expected_stored_modes_opt_in(self):
+        args = (dict(seed=7), 'binary', 'ptx', 15)
+        row3 = result_row(ORDERED, stored_modes=3)
+        row9 = result_row(ORDERED, stored_modes=9)
+
+        # Positive: default and explicit 3 accept top-3; explicit 9 accepts all-nine.
+        verify_scale.validate(row3, *args)
+        verify_scale.validate(row3, *args, expected_stored_modes=3)
+        verify_scale.validate(row9, *args, expected_stored_modes=9)
+        verify_scale.validate(result_row(STAGED, stored_modes=9), *args,
+                              expect_staged_opt00_workspace=True, expected_stored_modes=9)
+
+        # Cross-rejection: default and explicit 3 reject nine-mode; explicit 9 rejects top-3.
+        with self.assertRaisesRegex(ValueError, 'budget mismatch'):
+            verify_scale.validate(row9, *args)
+        with self.assertRaisesRegex(ValueError, 'budget mismatch'):
+            verify_scale.validate(row9, *args, expected_stored_modes=3)
+        with self.assertRaisesRegex(ValueError, 'budget mismatch'):
+            verify_scale.validate(row3, *args, expected_stored_modes=9)
+
+        # Keyword-only enforcement and exact int (3 or 9) validation.
+        with self.assertRaises(TypeError):
+            verify_scale.validate(row9, *args, False, None, 9)
+        for bad in (None, False, True, 0, 1, 2, 4, 8, 10, -3, 3.0, 9.0, '3', '9'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'invalid expected_stored_modes'):
+                verify_scale.validate(row3, *args, expected_stored_modes=bad)
+
+        # Nine-mode row mutations: high-rank score, rehashed/unhashed artifacts,
+        # rank count, duplicate candidate, float counts, and artifact file count still 3.
+        def mutate_row9(mutate, rehash_tsv=True):
+            row = result_row(ORDERED, stored_modes=9)
+            manifest = json.loads(row['manifest_json'])
+            mutate(row, manifest)
+            if rehash_tsv:
+                data = row['scores_tsv'].encode()
+                manifest['artifacts'][2].update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            row['manifest_json'] = json.dumps(manifest)
+            return row
+
+        # High-rank (rank 9) score mismatch with rehashed scores.tsv.
+        def bad_rank9_pose_score(row, manifest):
+            manifest['poses'][8]['reported_score'] = 99
+
+        def bad_rank9_tsv_score(row, manifest):
+            lines = row['scores_tsv'].splitlines()
+            lines[9] = '9\t9\t9\t0\t99'
+            row['scores_tsv'] = '\n'.join(lines) + '\n'
+
+        # High-rank artifact corruption without rehash (scores.tsv and poses.sdf).
+        def corrupt_rank9_tsv(row, manifest):
+            lines = row['scores_tsv'].splitlines()
+            lines[9] = '9\t9\t9\t0\t99'
+            row['scores_tsv'] = '\n'.join(lines) + '\n'
+
+        def corrupt_poses_sdf(row, manifest):
+            row['poses_sdf'] = 'mutated sdf'
+
+        # Duplicate candidate at rank 9 (matching TSV so candidate check triggers).
+        def dup_rank9_candidate(row, manifest):
+            manifest['poses'][8]['candidate_id'] = 1
+            lines = row['scores_tsv'].splitlines()
+            lines[9] = '9\t1\t9\t0\t5'
+            row['scores_tsv'] = '\n'.join(lines) + '\n'
+
+        # Truncated ranks (8 poses/rows despite modes_written=9).
+        def truncated_ranks(row, manifest):
+            manifest['poses'].pop()
+            row['scores_tsv'] = '\n'.join(row['scores_tsv'].splitlines()[:-1]) + '\n'
+
+        # Artifact file count must remain 3 even when 9 modes are stored.
+        def extra_artifact(row, manifest):
+            manifest['artifacts'].append(dict(path='extra.tsv', bytes=0, sha256='0' * 64))
+
+        # Float or mismatched written counts.
+        def float_manifest_modes(row, manifest):
+            manifest['effort']['num_modes_written'] = 9.0
+
+        def float_row_modes(row, manifest):
+            row['modes_written'] = 9.0
+
+        for label, mutate, rehash, pattern in (
+                ('rank9_pose_score', bad_rank9_pose_score, True, 'mismatched mode 9 reported_score'),
+                ('rank9_tsv_score', bad_rank9_tsv_score, True, 'mismatched mode 9 reported_score'),
+                ('corrupt_rank9_tsv', corrupt_rank9_tsv, False, 'corrupt scores.tsv'),
+                ('corrupt_poses_sdf', corrupt_poses_sdf, False, 'corrupt poses.sdf'),
+                ('dup_rank9_candidate', dup_rank9_candidate, True, 'duplicate candidate'),
+                ('truncated_ranks', truncated_ranks, True, 'rank count'),
+                ('extra_artifact', extra_artifact, True, 'artifact count'),
+                ('float_manifest_modes', float_manifest_modes, True, 'budget mismatch'),
+                ('float_row_modes', float_row_modes, True, 'budget mismatch'),
+        ):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                verify_scale.validate(mutate_row9(mutate, rehash_tsv=rehash), *args,
+                                      expected_stored_modes=9)
+
+    def test_summarize_expected_stored_modes_opt_in(self):
+        m3, tasks3 = summarize_fixture(stored_modes=3)
+        m9, tasks9 = summarize_fixture(stored_modes=9)
+
+        # Positive: default and explicit 3 accept top-3; explicit 9 accepts all-nine.
+        expected_groups = {
+            'all': dict(n=1, p50_task_ms=12.5, p95_task_ms=None),
+            'small': dict(n=1, p50_task_ms=12.5, p95_task_ms=None),
+            'low_torsion': dict(n=1, p50_task_ms=12.5, p95_task_ms=None),
+        }
+        self.assertEqual(scale_wave.summarize(m3, tasks3), expected_groups)
+        self.assertEqual(scale_wave.summarize(m3, tasks3, expected_stored_modes=3), expected_groups)
+        self.assertEqual(scale_wave.summarize(m9, tasks9, expected_stored_modes=9), expected_groups)
+
+        # Cross-rejection: default and explicit 3 reject nine-mode; explicit 9 rejects top-3.
+        with self.assertRaisesRegex(ValueError, 'invalid execution'):
+            scale_wave.summarize(m9, tasks9)
+        with self.assertRaisesRegex(ValueError, 'invalid execution'):
+            scale_wave.summarize(m9, tasks9, expected_stored_modes=3)
+        with self.assertRaisesRegex(ValueError, 'invalid execution'):
+            scale_wave.summarize(m3, tasks3, expected_stored_modes=9)
+
+        # Keyword-only enforcement and exact int (3 or 9) validation.
+        with self.assertRaises(TypeError):
+            scale_wave.summarize(m9, tasks9, 9)
+        for bad in (None, False, True, 0, 1, 2, 4, 8, 10, -3, 3.0, 9.0, '3', '9'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'invalid expected_stored_modes'):
+                scale_wave.summarize(m3, tasks3, expected_stored_modes=bad)
+
+        # Config store_modes vs per-task modes_written mismatch and non-int rejection.
+        m_task_mismatch, t_task_mismatch = summarize_fixture(stored_modes=9)
+        m_task_mismatch['tasks'][0]['modes_written'] = 3
+        with self.assertRaisesRegex(ValueError, 'invalid task result'):
+            scale_wave.summarize(m_task_mismatch, t_task_mismatch, expected_stored_modes=9)
+
+        m_cfg_mismatch, t_cfg_mismatch = summarize_fixture(stored_modes=9)
+        m_cfg_mismatch['configuration']['store_modes'] = 3
+        with self.assertRaisesRegex(ValueError, 'invalid execution'):
+            scale_wave.summarize(m_cfg_mismatch, t_cfg_mismatch, expected_stored_modes=9)
+
+        m_cfg_float, t_cfg_float = summarize_fixture(stored_modes=9)
+        m_cfg_float['configuration']['store_modes'] = 9.0
+        with self.assertRaisesRegex(ValueError, 'invalid execution'):
+            scale_wave.summarize(m_cfg_float, t_cfg_float, expected_stored_modes=9)
+
+        m_task_float, t_task_float = summarize_fixture(stored_modes=9)
+        m_task_float['tasks'][0]['modes_written'] = 9.0
+        with self.assertRaisesRegex(ValueError, 'invalid task result'):
+            scale_wave.summarize(m_task_float, t_task_float, expected_stored_modes=9)

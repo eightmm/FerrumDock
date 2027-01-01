@@ -233,7 +233,9 @@ def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_
 
 
 def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspace=False,
-             phase_counts=None):
+             phase_counts=None, expected_stored_modes=3):
+    require(type(expected_stored_modes) is int and expected_stored_modes in (3, 9),
+            'invalid expected_stored_modes')
     mapping = ordered_mapping(expect_staged_opt00_workspace)
     key = row['task_id']
     m = json.loads(row['manifest_json'])
@@ -259,7 +261,9 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
             m['objective']['scorer'] == 'vina-pair-reference', f'{key}: wrong execution policy')
     require((c['exhaustiveness'], c['mc_steps_per_chain'], c['local_max_evaluations']) == (1024, steps, 128)
             and e['chains_requested'] == 1024 and e['mc_proposals_requested'] == 1024 * steps
-            and e['num_modes_requested'] == 9 and e['num_modes_written'] == row['modes_written'] == 3
+            and e['num_modes_requested'] == 9
+            and type(e['num_modes_written']) is int and type(row['modes_written']) is int
+            and e['num_modes_written'] == row['modes_written'] == expected_stored_modes
             and row['total_evaluations'] == e['total_evaluations'] > 0, f'{key}: budget mismatch')
     try:
         phases = decompose_effort(e, steps)
@@ -278,7 +282,7 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
     require(len(fields) == len(set(fields)) and {*ids, 'reported_score'} <= set(fields),
             f'{key}: invalid score header')
     scores = list(reader)
-    require(len(scores) == len(m['poses']) == 3, f'{key}: rank count')
+    require(len(scores) == len(m['poses']) == expected_stored_modes, f'{key}: rank count')
     for i, (score, pose) in enumerate(zip(scores, m['poses'], strict=True), 1):
         require(None not in score and None not in score.values() and
                 all(type(pose.get(k)) is int and pose[k] >= 0 and score[k] == str(pose[k]) for k in ids)
@@ -299,7 +303,7 @@ def validate(row, task, binary, kernel, steps=15, *, expect_staged_opt00_workspa
             if k in score or k in pose:
                 require(k in score and type(pose.get(k)) in (int, float) and math.isfinite(pose[k])
                         and float(score[k]) == pose[k], f'{key}: mismatched mode {i} {k}')
-    require(len({p['candidate_id'] for p in m['poses']}) == 3, f'{key}: duplicate candidate')
+    require(len({p['candidate_id'] for p in m['poses']}) == expected_stored_modes, f'{key}: duplicate candidate')
     require(abs(row['best_score'] - m['poses'][0]['reported_score']) <= 5.001e-7, f'{key}: rank one score')
     if phase_counts is not None:
         phase_counts.update(phases)

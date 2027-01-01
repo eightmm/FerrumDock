@@ -970,6 +970,50 @@ reported evaluations matched the reference. This is not an estimate of a
 queue-widening speedup; the fallback can return immediately and the writer
 runs concurrently. No queue size, acknowledgement or durability change.
 
+`screen-mixed-live1` interleaved the same three private PTX bodies in 12
+triples (each of the six permutations twice). All 36,000 task rows matched
+stored outputs and effort. Median throughput was 50.75 (`joint_guard`),
+51.95 (`wide_base`), and 51.55 (`full_exp`) tasks/s. Within triples, paired
+median gains versus `joint_guard` were +2.47% and +1.55%, both higher in
+12/12; `wide_base` versus `full_exp` was +0.79%, higher in 10/12. Sampled
+arm-median SM clocks were 2,025/2,025/2,032 MHz; whole-device memory ranged
+from ~39 to 73 GiB, with no tenant isolation. This is far smaller than the
+prior +22.11% pilot and does not establish a gain at scale or a default.
+`retier10-wide1` followed up with 10k ABBA/BAAB: 80,064 rows including
+warmups matched exactly. Across four measured arms per image, summed wall
+was 848.31 → 826.07 s for 40k tasks each (47.15 → 48.42 tasks/s,
+21.21 → 20.65 ms/task, pooled +2.69%). Paired gains +11.14%, +2.52%,
+−6.75%, +4.77%; median +3.65%. Both images ran below the prior 100k
+`joint_guard` throughput here. The shared device used ~72–73 GiB and arm
+median clocks varied by run. This is a small mostly positive comparison,
+not a sustained ≥55/s, a replication interval, or a release gate pass.
+All four B runs recorded some owner intervals ≥55/s, but only 15/156 live
+intervals across that arm met the threshold; 21 were <40/s. These are
+contiguous owner-clock intervals, not independent replicates or wall rates.
+
+`nine-live2` separately checked the full stored top nine at 256 tasks
+balanced across the four receptors (128 hard ligands with 9–16 active
+rotors). Two runs each of `joint_guard`, `wide_base`, and `full_exp` agreed
+in all 1,536 task occurrences, 13,824 stored poses, bitwise FP64 best
+scores, and per-task effort (522,916,733 reported evaluations per run).
+The top three struct records and byte prefixes also matched historical
+stock on the selected IDs. The independent native reader matched the
+legacy reader on 1k top-three rows, then rejected four malformed Parquet
+payload/count controls. The mode count is an explicit helper opt-in; the
+archival scale CLI still expects top three. This is not a comparison of
+pre-clustering pools, independent docking accuracy, recovery under nine
+stored modes, or large-scale all-nine timing.
+
+An output-only `summary_stash` probe kept 128 registers and reduced entry
+spill-store/load bytes on sm_120 (388/1,004 → 340/996 from `wide_base`)
+but increased evaluator stores (4 → 20 bytes) and sm_75 entry spill-loads
+(756 → 760 bytes). It failed the all-architecture resource gate; no GPU run.
+The isolated `curv_gate` changes when two side-effect-free norms run, only
+skipping them when curvature is already invalid. Static resources were
+unchanged from `joint_guard` on sm_75/89/120. Host predicate tests compared
+32,856 cases and rejected two intentional errors. Not device parity or
+performance evidence.
+
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
 census used the exact checked fixture pair tables. Pull steps fell well

@@ -81,20 +81,25 @@ def journal_check(path, ids):
     return peak
 
 
-def summarize(m, tasks):
+def summarize(m, tasks, *, expected_stored_modes=3):
+    require(type(expected_stored_modes) is int and expected_stored_modes in (3, 9),
+            'invalid expected_stored_modes')
     keys = [t['task_id'] for t in tasks]
     require(len(keys)==len(set(keys))==len({t['ligand_row'] for t in tasks}),'duplicate ligand task')
     a,cfg = m['accounting'],m['configuration']
     require(a['pipeline_drained'] and a['credits_released'] and a['tasks_total']==a['completed']==len(tasks)
             and not a['failed'] and not a['cancelled'] and not m['verified_tasks_reused'],'incomplete or reused')
     require(cfg['backend']=='cuda' and cfg['ptx_source']=='rust-bundled' and cfg['ordered_pair_gradients'] and
-            cfg['resident_mc'] and cfg['store_modes']==3,'invalid execution')
+            cfg['resident_mc'] and type(cfg['store_modes']) is int and cfg['store_modes']==expected_stored_modes,
+            'invalid execution')
     require([r['task_id'] for r in m['tasks']]==keys,'task loss or order drift')
     require(m['recovery_profile']['verify_inputs']['count'] == 2 * len(keys), 'verification count drift')
     for r,t in zip(m['tasks'],tasks,strict=True):
         require(r['receptor']==t['receptor'] and r['ligand'].endswith(f"#row={t['ligand_row']}"), 'input drift')
         require(r['seed']==t['seed'] and r['status']=='completed' and r['evaluations_complete'] and
-                r['device_ordinal']==0 and r['total_evaluations']>0 and r['modes_written']==3,'invalid task result')
+                r['device_ordinal']==0 and r['total_evaluations']>0 and
+                type(r['modes_written']) is int and r['modes_written']==expected_stored_modes,
+                'invalid task result')
     groups = {}
     for r in m['tasks']:
         require(type(r['ligand_atoms']) is int and r['ligand_atoms'] > 0 and
