@@ -325,6 +325,34 @@ states checked. The instrumentation can change timing. This does not
 clear CR07 or attribute earlier failures to CAS order. Evidence:
 `atomic-controls-proof1`, `atomic-cycle-proof1`, `atomic-large-proof1`.
 
+`atomic-cas-live1` added an off-tree conservation check for the same 10GS
+protocol. For checked warps, sum initial gradient word bits, add the
+bitwise increment around each successful CAS, subtract final gradient
+word bits, all modulo 2³². A bit flip after the fold produced the expected
+nonzero residue and gradient digest difference. The ordinary ordered
+controls matched; the natural atomic repeats differed in 1/16 stock and
+3/16 instrumented pairs (one final chain per pair, unchanged call counts).
+Those instrumented divergences were at physical chains 606/516/944,
+**outside** the observed 992–1023 window. Non-mutated checked rows produced
+no nonzero residue, so this verifies the diagnostic and repeats the
+nondeterminism but cannot attribute those four differences to CAS order
+or rule out update loss at the differing chains.
+
+`atomic-cas-all-live1` extended tracing to all 1,024 physical chains and
+17,700,390 checked atomic evaluations; no natural difference in 16 pairs
+per image. The same binaries with reverse image order and 48 pairs per
+image (`atomic-cas-all-live2`) found one natural traced pair with different
+intermediate gradient digests in two chains, at zero-based rows 217/218.
+Coordinates and total energy matched at those rows, the modulo residue
+was zero and both final chain snapshots and work agreed. All 49,167,750
+reported instrumented atomic evaluations reached the conservation check;
+no natural nonzero residue was observed, and the deliberate bit flip was
+caught. No stock difference in that run. This supports—but does not
+establish—rounding from different addition orders, as unchanged CAS
+operands were not independently observed. It does not explain the earlier
+stock-only differences or establish deterministic CUDA execution. No
+product kernel change.
+
 ## Recovery and isolated controls (2027-01-01)
 
 `grid-idle-live2` injected an allocation code 2 before the third regular
@@ -1153,9 +1181,42 @@ update (same-lane conditional reset; final copy fence retained). Only the
 dedicated entry and its evaluator changed. No architecture's register or
 spill counts increased; sm_120 disassembly had two fewer `WARPSYNC` sites.
 1,280 long-dimension boundary rows and separate edge checks matched. This
-is not a race-freedom proof or measured speed gain. Two fixed-count
-ordered-fold variants reduced per-round votes using a portable max shuffle
-but increased stack/spill metrics; neither was run.
+is not a race-freedom proof. The follow-up four-fixture `nosync-cost-live1`
+paired kernel result was −0.015% [−0.087%, +0.067%], not a usable gain.
+Retain both fences in the product. Two fixed-count ordered folds with a
+portable max shuffle increased stack/spill metrics and did not run.
+
+`native-fold-live1` tried the same ordered per-peer additions with a
+native integer reduction (`redux.sync.max.u32`, sm_80 minimum), at the
+first endpoint or both endpoints. Compare to `wide_base` rebuilt for
+sm_80; its PTX differed from the sm_75 control only in the target line.
+The variants changed only the dedicated evaluator, retained resource
+limits on sm_89/120 and matched checked edge/full-chain/effort signatures.
+In twelve balanced three-way blocks on Blackwell, paired single-stream
+kernel time increased **3.36%** [3.14%, 3.58%] and **1.72%** [1.57%, 1.94%],
+respectively: no faster pair, even with equal 2,317 MHz arm-median SM
+clocks. No sm_89 live coverage, throughput improvement or bundle change.
+
+`grid-cache-live2` kept the same explicit global pointer conversion and
+inline-assembly memory clobber across three corner-load policies (CA / NC /
+CG). No cache reservation or context policy change. Uploaded analytic
+and device-built grids alternated A/B with fresh and rebound workspaces;
+32 states per image, coordinates/gradient norm/effort equal. The first
+analytic test used the unscaled mathematical norm rather than OPT00's
+ordered scaled FP32 norm (one ULP on key B); the exact oracle was fixed,
+not relaxed. No allocator-address reuse was proven. Twelve matched Blackwell
+trios showed −0.69% [−0.83%, −0.53%] NC and −4.23% [−4.31%, −4.07%] CG
+single-stream kernel time versus CA, each faster 12/12. That isolates the
+load policy with the matched wrapper, not the effect of replacing the
+original Rust raw load in an end-to-end screen. `cg-screen-live1`
+then compared `wide_base` raw loads directly to CG, same host build/exact
+configuration. 20,320 rows (32-task warm pair, 64-task ABBA and 20×1k)
+matched stored output and effort. At 1k, medians fell 50.93 → 49.34 tasks/s
+(19.64 → 20.27 amortized ms/task); paired −3.38% [−3.93%, −2.34%],
+1/10 faster. Snapshot wait was +5.12%. SM clock medians were 2,055 and
+1,991 MHz on a shared GPU, unlike the isolated-kernel comparison. This is
+not clock-controlled attribution, but shows no end-to-end improvement in
+this workload, so do not expand or adopt it. No bundle change.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU
