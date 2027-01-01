@@ -1292,6 +1292,17 @@ These are single-stream probes, not end-to-end improvements. Do not
 expand or change the bundle. The first live invocation was refused by
 the reservation tool before CUDA because its visibility mask was empty.
 
+`rigid-projection-live1` kept the FP32 reduction order and compared omission
+of six lane-zero rebroadcasts against a dual-half-warp translation/torque
+projection. A 200,000-pair CPU model matched, including signed zeros; swapped
+lane inputs and reversed reduction order were detected, and NaNs were
+compared by class. Evaluator PTX shuffles fell from 73 to 67 and 52,
+respectively, without increasing the measured sm_75/89/120 static resource
+counters. Blackwell snapshot and effort checks matched. In 12 balanced
+trios, single-stream kernel deltas versus private `wide_base` were −0.63%
+[−0.76%, −0.52%] and −0.26% [−0.48%, −0.12%], each faster 12/12, but below
+the 1.5% follow-up threshold. No end-to-end gain or PTX promotion claimed.
+
 The 1k `trace40-envelope1` offline replay counts 3,000 ordered MC launch
 intervals in each of four archived runs. Given the prior same-device
 static ceiling of 752 simultaneous CTAs, the time-weighted *upper bound*

@@ -199,8 +199,10 @@ qualification, second-host reproducibility, or authorization to publish.
 6,285,450-byte archives on the same host (`c05e2f766615a10173d8aa40d0bac5cbc28c9a5fc2f1271c5fcec35caaa68219`).
 Both passed driver-free smoke and contained the same device lock and 20 exact
 external package entries bound to the bundled kernel manifest. The build was
-untracked-only dirty (`dirty=true`, `tracked_modified=false`), not a clean
-build, a second-host check, or closure of any licensing blocker.
+untracked-only dirty (`dirty=true`, `tracked_modified=false`). The exact
+new archive also passed the same host's driver-only CUDA module and pair
+smoke (`portable-device-driver1`). This still is not a clean build, a
+second-host check, or closure of any licensing blocker.
 
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared
