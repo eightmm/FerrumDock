@@ -111,6 +111,71 @@ def check_plan_workspace(plan, expect_staged_opt00_workspace):
         require(isinstance(override, dict), 'invalid plan override')
         require(STAGED_OVERRIDE not in override,
                 'unexpected staged_opt00_workspace in plan override')
+    _check_ordinary_override(plan)
+
+
+def _override_axis(override):
+    # Import at call time: the runner already uses check_batch_mapping here.
+    from scale_wave import OVERRIDES, SWITCHES, OVERRIDE_CHOICES
+
+    require(isinstance(override, dict) and len(override) == 1, 'invalid plan override')
+    (name, value), = override.items()
+    require(name in SWITCHES or name in OVERRIDES, f'unsupported plan override: {name}')
+    if name in SWITCHES:
+        require(value is True, f'invalid boolean plan override: {name}')
+        return name, [SWITCHES[name]]
+    require(type(value) is int and (value in OVERRIDE_CHOICES[name] if name in OVERRIDE_CHOICES
+                                    else 0 < value < 32), f'invalid plan override: {name}={value}')
+    return name, [OVERRIDES[name][0], str(value)]
+
+
+def _check_ordinary_override(plan):
+    from scale_wave import SWITCHES
+
+    override = plan.get('override')
+    name, expect = _override_axis(override) if override is not None else (None, [])
+    if override is not None:
+        require(plan.get('soak_hours') is None, 'plan override forbids soak_hours')
+    width = plan.get('width_series', False)
+    require(width is False or (width is True and name == 'max_inflight'),
+            'width_series requires max_inflight override')
+    if 'flags' not in plan:
+        return  # Stripped archives can still be checked against batch receipts.
+    flags = plan['flags']
+    enabled = []
+    for axis, flag in SWITCHES.items():
+        found = [f for f in flags if f.partition('=')[0] == flag]
+        if axis == name or not found:
+            continue
+        message = f'plan override {name} forbids' if name else 'unexpected'
+        # Archived depth experiments can pin one explicit base switch and vary
+        # a numeric axis. Bind that switch too, rather than dropping it.
+        require(name is not None and name not in SWITCHES and found == [flag], f'{message} {flag}')
+        enabled.append(axis)
+    require(len(enabled) <= 1, 'plan forbids multiple workspace switches')
+    if expect:
+        found = [i for i, f in enumerate(flags) if f.partition('=')[0] == expect[0]]
+        require(len(found) == 1 and flags[found[0]:found[0]+len(expect)] == expect,
+                f'plan flags must record {" ".join(expect)}')
+
+
+def check_batch_override(batch, override, flags=()):
+    from scale_wave import check_override_receipt, SWITCHES
+
+    config = batch['configuration']
+    name, _ = _override_axis(override) if override is not None else (None, [])
+    if name == STAGED_OVERRIDE:
+        check_batch_mapping(batch, True)
+    else:
+        keys = ('reuse_workspaces', 'dynamic_slots')
+        enabled = {key for key in keys if key == name or SWITCHES[key] in flags}
+        for key in keys:
+            # Only a claimed switch makes both fields mandatory. Older ordinary
+            # batches may not carry the false-valued receipts at all.
+            if enabled or key in config:
+                require(config.get(key) is (key in enabled), f'wrong switch: {key}')
+    if name is not None:
+        check_override_receipt(config, override)
 
 
 def check_batch_mapping(batch, expect_staged_opt00_workspace):
@@ -134,7 +199,7 @@ def check_batch_mapping(batch, expect_staged_opt00_workspace):
 
 
 def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_oom_recovery=False,
-                     bind_result=False):
+                     bind_result=False, control_plan=None):
     require(type(expect_staged_opt00_workspace) is bool, 'invalid expect_staged_opt00_workspace')
     require(type(allow_oom_recovery) is bool, 'invalid allow_oom_recovery')
     warm_dir = root / 'warm'
@@ -156,6 +221,8 @@ def check_warm_batch(root, expect_staged_opt00_workspace, *, record=None, allow_
     data = warm_manifest.read_bytes()
     batch = json.loads(data)
     check_batch_mapping(batch, expect_staged_opt00_workspace)
+    if control_plan is not None:
+        check_batch_override(batch, control_plan.get('override'), control_plan.get('flags', ()))
     check_oom_counters(batch, record=record, allow_oom_recovery=allow_oom_recovery)
     if bind_result:
         result = batch.get('result_db_sha256')
@@ -353,7 +420,8 @@ def check_oom_counters(batch, *, allow_oom_recovery=False, record=None):
 
 
 def verify(root, size, binary, kernel, library, record, multi, restart=None, steps=15,
-           expected_revision=None, allow_oom_recovery=False, *, expect_staged_opt00_workspace=False):
+           expected_revision=None, allow_oom_recovery=False, *, expect_staged_opt00_workspace=False,
+           control_plan=None):
     import pyarrow.parquet as pq
     manifest = root/f'{size}.json'
     require(digest(manifest) == record['manifest_sha256'] and record['count'] == size, 'roster drift')
@@ -371,6 +439,8 @@ def verify(root, size, binary, kernel, library, record, multi, restart=None, ste
     batch = json.loads(batch_bytes)
     del batch_bytes
     check_batch_mapping(batch, expect_staged_opt00_workspace)
+    if control_plan is not None:
+        check_batch_override(batch, control_plan.get('override'), control_plan.get('flags', ()))
     splits, exact_retries, grid_retries = _check_oom_counters(
         batch,
         allow_oom_recovery=allow_oom_recovery,
@@ -470,7 +540,8 @@ def main(argv=None):
     if isinstance(records[0], dict) and isinstance(records[0].get('batches'), dict):
         require(STAGED_OVERRIDE not in records[0]['batches'], 'misplaced staged_opt00_workspace in warm record')
     warm_digest = check_warm_batch(args.root, args.expect_staged_opt00_workspace, record=records[0],
-                                   allow_oom_recovery=args.allow_oom_recovery, bind_result=True)
+                                   allow_oom_recovery=args.allow_oom_recovery, bind_result=True,
+                                   control_plan=plan)
     warm_db_digest = None
     if warm_digest is not None:
         path = args.root / 'warm' / 'results.parquet'
@@ -493,7 +564,7 @@ def main(argv=None):
     for size, record in zip(plan['sizes'], records[1:], strict=True):
         rec = verify(args.root, size, plan['binary'], kernel, library, record, multi, args.restart, steps,
                      args.expected_revision, allow_oom_recovery=args.allow_oom_recovery,
-                     expect_staged_opt00_workspace=args.expect_staged_opt00_workspace)
+                     expect_staged_opt00_workspace=args.expect_staged_opt00_workspace, control_plan=plan)
         if args.restart:
             rec['restart_summary_sha256'] = digest(args.restart/'summary.json')
         print(size, rec['build'], rec['effort']['total_evaluations'], flush=True)

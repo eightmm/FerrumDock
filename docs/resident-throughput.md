@@ -786,6 +786,14 @@ ordered control matched the stock `jg100` prefix by task ID, stored
 artifact bytes, pose metadata and effort (96 stored modes, 65,522,739
 evaluations, zero failed tasks). `move32-proof1` is a correctness check,
 not a timing result or a comparison of all nine requested modes.
+`moveperf-live1` then compared clean source builds `20269804` and
+`34113a43` with the same stock PTX, 32-task AB warmup, 64-task ABBA
+pilot and five 1k crossover blocks (10 paired comparisons). All 26 DBs
+matched the sealed reference's stored modes and effort (20,320 task
+rows). On the 1k arm, marginal median 44.48 → 43.14 tasks/s and median
+paired −0.36% (descriptive block bootstrap 95% −2.69% to +1.33%, 4/10
+wins). The pointer-transfer regression still proves copies were removed;
+this does not establish an end-to-end gain or justify scaling to 100k.
 
 `invh2-live1` (host `883807d1`, RTX PRO 6000 Blackwell Max-Q) moved
 only the gradient scale reciprocal into the OPT00 evaluator's atom-loop
@@ -1243,6 +1251,16 @@ digest. A null value means no DB was hashed, even if `warm_batch_verified`
 is true. Ordinary legacy archives without `warm/` remain supported.
 The 20 `Overlap1-ABBA1` warm DBs matched both digests offline. This does
 not validate warm rows or change `compare_overlap` / `soak_report`.
+
+The scale verifier CLI also checks a declared execution override against
+both warm and measured batch configurations. It uses the runner's axis
+and unit definitions without reconstructing old defaults. Archived depth
+experiments that explicitly combine a numeric override with workspace reuse
+bind both settings. Ordinary stripped controls may still omit inactive
+switch receipts. The `override-replay1` offline inventory accepted 168
+archived plans, 168 warm manifests and 174 measured manifests. The first
+stricter replay rejected two legitimate depth-plus-reuse plans; the test
+now covers that combination and rejects an unrecorded switch change.
 
 ### Fresh screens versus recovery evidence
 

@@ -53,7 +53,8 @@ STAGED_FLAGS = [*ORDINARY_FLAGS, '--staged-opt00-workspace']
 
 def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measured=False,
                    include_warm=True, plan_extra=None, plan_drop=(), warm_batch_override=None,
-                   warm_record=None, measured_batches_extra=None, measured_record_batches=None):
+                   warm_record=None, measured_batches_extra=None, measured_record_batches=None,
+                   warm_config_extra=None, measured_config_extra=None):
     library = root / 'library'
     library.write_text('row 0 a b c ligand pdbqt\n')
     ptx = root / 'kernel.ptx'
@@ -81,7 +82,10 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
     if include_warm:
         warm = root / 'warm'
         warm.mkdir()
-        warm_batch = (dict(configuration=batch_config(staged_warm), batches=dict(workspace_oom_splits=0))
+        warm_cfg = batch_config(staged_warm)
+        if warm_config_extra:
+            warm_cfg.update(warm_config_extra)
+        warm_batch = (dict(configuration=warm_cfg, batches=dict(workspace_oom_splits=0))
                       if warm_batch_override is None else dict(warm_batch_override))
         (warm / 'results.parquet').write_bytes(b'warm fixture')
         warm_batch['result_db_sha256'] = warm_entry['result_sha256'] = verify_scale.digest(warm / 'results.parquet')
@@ -109,7 +113,10 @@ def make_scale_run(root, *, staged_plan=False, staged_warm=False, staged_measure
     measured_batches = dict(workspace_oom_splits=0)
     if measured_batches_extra:
         measured_batches.update(measured_batches_extra)
-    batch = dict(configuration=batch_config(staged_measured), batches=measured_batches,
+    measured_cfg = batch_config(staged_measured)
+    if measured_config_extra:
+        measured_cfg.update(measured_config_extra)
+    batch = dict(configuration=measured_cfg, batches=measured_batches,
                  tasks=[dict(task, ligand='library#row=0', torsions=8, status='completed', modes_written=3,
                              total_evaluations=20000, best_reported_score=-3)],
                  result_db_sha256=record['result_sha256'], stage_timing_ms=dict(total_evaluations=20000))
@@ -528,17 +535,21 @@ class VerifyScaleWorkspace(unittest.TestCase):
             self.assertIs(report['expect_staged_opt00_workspace'], False)
             self.assertIs(report['warm_batch_verified'], True)
 
-        # 2. Ordinary control with a non-staged single-axis override (e.g. streams or reuse_workspaces).
-        for override, extra in (
-                ({'streams': 16}, {'width_series': False}),
-                ({'reuse_workspaces': True}, {'width_series': False}),
-                ({'max_inflight': 16}, {'width_series': True}),
+        # 2. Ordinary control with a non-staged single-axis override (matched plan flags and batch configs).
+        for override, extra, extra_flags, cfg_extra in (
+                ({'streams': 16}, {'width_series': False}, ['--resident-streams', '16'],
+                 {'resident_stream_limit': 16}),
+                ({'reuse_workspaces': True}, {'width_series': False}, ['--reuse-workspaces'],
+                 {'reuse_workspaces': True, 'dynamic_slots': False}),
+                ({'max_inflight': 16}, {'width_series': True}, ['--max-inflight', '16'],
+                 {'max_inflight': 16}),
         ):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 library, ptx, row = make_scale_run(
                     root, staged_plan=False, staged_warm=False, staged_measured=False,
-                    plan_extra=dict(override=override, **extra))
+                    plan_extra=dict(override=override, flags=[*ORDINARY_FLAGS, *extra_flags], **extra),
+                    warm_config_extra=cfg_extra, measured_config_extra=cfg_extra)
                 report = run_cli(root, library, ptx, row)
                 self.assertIs(report['expect_staged_opt00_workspace'], False)
                 self.assertIs(report['warm_batch_verified'], True)
@@ -715,3 +726,223 @@ class VerifyScaleWorkspace(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, 'misplaced grid_oom_exact_retries'):
                 run_cli(root, *args, ['--allow-oom-recovery'])
+
+    def test_check_batch_override_matches_switches_and_supported_axes(self):
+        # Ordinary control (override=None): legacy omission and explicit False both pass; True/non-bool fail.
+        verify_scale.check_batch_override(dict(configuration=batch_config(False)), None)
+        verify_scale.check_batch_override(
+            dict(configuration=dict(batch_config(False), reuse_workspaces=False, dynamic_slots=False)),
+            None,
+        )
+        for switch in ('reuse_workspaces', 'dynamic_slots'):
+            for bad in (True, 0, 1, None, 'false'):
+                with self.subTest(none_switch=switch, bad=bad), self.assertRaisesRegex(ValueError, 'wrong switch'):
+                    verify_scale.check_batch_override(
+                        dict(configuration=dict(batch_config(False), **{switch: bad})),
+                        None,
+                    )
+
+        # Boolean switch overrides require exact check_switches semantics (both switches explicit bools).
+        for active, other in (('reuse_workspaces', 'dynamic_slots'), ('dynamic_slots', 'reuse_workspaces')):
+            valid = dict(batch_config(False), **{active: True, other: False})
+            verify_scale.check_batch_override(dict(configuration=valid), {active: True})
+            for bad_cfg in (
+                    batch_config(False),
+                    dict(batch_config(False), **{active: True}),
+                    dict(batch_config(False), **{active: True, other: True}),
+                    dict(batch_config(False), **{active: False, other: False}),
+                    dict(batch_config(False), **{active: 1, other: False}),
+                    dict(batch_config(False), **{active: True, other: 0}),
+                    dict(batch_config(False), **{active: True, other: None}),
+            ):
+                with self.subTest(active=active, bad_cfg=bad_cfg), self.assertRaisesRegex(ValueError, 'wrong switch'):
+                    verify_scale.check_batch_override(dict(configuration=bad_cfg), {active: True})
+
+        # Staged switch override delegates to staged batch mapping.
+        verify_scale.check_batch_override(dict(configuration=batch_config(True)), {'staged_opt00_workspace': True})
+        with self.assertRaises(ValueError):
+            verify_scale.check_batch_override(dict(configuration=batch_config(False)), {'staged_opt00_workspace': True})
+
+        # Numeric overrides check exact scaled integer receipt and reject unexpected active switches.
+        for override, key, expected in (
+                ({'device_budget_mib': 4096}, 'device_budget_bytes', 4096 * 1024 * 1024),
+                ({'device_budget_mib': 16384}, 'device_budget_bytes', 16384 * 1024 * 1024),
+                ({'max_inflight': 8}, 'max_inflight', 8),
+                ({'streams': 16}, 'resident_stream_limit', 16),
+                ({'verify_overlap': 8}, 'verify_overlap', 8),
+        ):
+            legacy_ok = dict(batch_config(False), **{key: expected})
+            modern_ok = dict(legacy_ok, reuse_workspaces=False, dynamic_slots=False)
+            verify_scale.check_batch_override(dict(configuration=legacy_ok), override)
+            verify_scale.check_batch_override(dict(configuration=modern_ok), override)
+            for bad_val in (None, expected + 1, float(expected), str(expected), True):
+                with self.subTest(override=override, bad_val=bad_val), self.assertRaisesRegex(ValueError, key):
+                    verify_scale.check_batch_override(dict(configuration=dict(batch_config(False), **{key: bad_val})),
+                                                      override)
+            with self.subTest(override=override, missing=key), self.assertRaisesRegex(ValueError, key):
+                verify_scale.check_batch_override(dict(configuration=batch_config(False)), override)
+            for switch in ('reuse_workspaces', 'dynamic_slots'):
+                with self.subTest(override=override, switch=switch), self.assertRaisesRegex(ValueError, 'wrong switch'):
+                    verify_scale.check_batch_override(
+                        dict(configuration=dict(legacy_ok, **{switch: True})),
+                        override,
+                    )
+
+        # Invalid override shapes/values fail closed.
+        for bad_override in (
+                {},
+                {'unknown': 1},
+                {'streams': 16, 'max_inflight': 16},
+                {'reuse_workspaces': False},
+                {'reuse_workspaces': 1},
+                {'dynamic_slots': None},
+                {'device_budget_mib': 1024},
+                {'max_inflight': 64},
+                {'streams': 8},
+                {'streams': True},
+                {'verify_overlap': 0},
+                {'verify_overlap': 32},
+                {'verify_overlap': True},
+        ):
+            with self.subTest(bad_override=bad_override), self.assertRaises(ValueError):
+                verify_scale.check_batch_override(dict(configuration=batch_config(False)), bad_override)
+
+    def test_cli_compares_warm_and_measured_batches_against_plan_override(self):
+        cases = [
+            ('reuse_workspaces', {'reuse_workspaces': True}, ['--reuse-workspaces'],
+             {'reuse_workspaces': True, 'dynamic_slots': False},
+             {'reuse_workspaces': False, 'dynamic_slots': False}, 'wrong switch'),
+            ('dynamic_slots', {'dynamic_slots': True}, ['--dynamic-slots'],
+             {'reuse_workspaces': False, 'dynamic_slots': True},
+             {'reuse_workspaces': False, 'dynamic_slots': False}, 'wrong switch'),
+            ('device_budget_mib', {'device_budget_mib': 4096}, ['--device-budget-mib', '4096'],
+             {'device_budget_bytes': 4096 * 1024 * 1024},
+             {'device_budget_bytes': 8192 * 1024 * 1024}, 'device_budget_bytes'),
+            ('max_inflight', {'max_inflight': 16}, ['--max-inflight', '16'],
+             {'max_inflight': 16}, {'max_inflight': 32}, 'max_inflight'),
+            ('streams', {'streams': 16}, ['--resident-streams', '16'],
+             {'resident_stream_limit': 16}, {'resident_stream_limit': 32}, 'resident_stream_limit'),
+            ('verify_overlap', {'verify_overlap': 8}, ['--verify-overlap', '8'],
+             {'verify_overlap': 8}, {'verify_overlap': 16}, 'verify_overlap'),
+            ('reuse_depth', {'verify_overlap': 8}, ['--verify-overlap', '8', '--reuse-workspaces'],
+             {'verify_overlap': 8, 'reuse_workspaces': True, 'dynamic_slots': False},
+             {'verify_overlap': 8, 'reuse_workspaces': False, 'dynamic_slots': False}, 'wrong switch'),
+        ]
+        for label, override, extra_flags, good_cfg, bad_cfg, error in cases:
+            # Both warm and measured match: passes.
+            with self.subTest(case=label, mode='match'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(
+                    root,
+                    plan_extra=dict(override=override, flags=[*ORDINARY_FLAGS, *extra_flags], width_series=False),
+                    warm_config_extra=good_cfg,
+                    measured_config_extra=good_cfg,
+                )
+                report = run_cli(root, *args)
+                self.assertIs(report['warm_batch_verified'], True)
+
+            # Stripped legacy plan without flags still enforces override on warm and measured batches.
+            with self.subTest(case=label, mode='no_flags'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(
+                    root,
+                    plan_extra=dict(override=override),
+                    plan_drop=('flags',),
+                    warm_config_extra=good_cfg,
+                    measured_config_extra=good_cfg,
+                )
+                if label == 'reuse_depth':
+                    with self.assertRaisesRegex(ValueError, 'wrong switch'):
+                        run_cli(root, *args)
+                else:
+                    self.assertIs(run_cli(root, *args)['warm_batch_verified'], True)
+
+            # Warm batch drift is rejected.
+            with self.subTest(case=label, mode='warm_drift'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(
+                    root,
+                    plan_extra=dict(override=override, flags=[*ORDINARY_FLAGS, *extra_flags], width_series=False),
+                    warm_config_extra=bad_cfg,
+                    measured_config_extra=good_cfg,
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    run_cli(root, *args)
+                self.assertFalse((root / 'report.json').exists())
+
+            # Measured batch drift is rejected.
+            with self.subTest(case=label, mode='measured_drift'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(
+                    root,
+                    plan_extra=dict(override=override, flags=[*ORDINARY_FLAGS, *extra_flags], width_series=False),
+                    warm_config_extra=good_cfg,
+                    measured_config_extra=bad_cfg,
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    run_cli(root, *args)
+                self.assertFalse((root / 'report.json').exists())
+
+            # Missing override receipt in measured batch is rejected (no inferred default).
+            with self.subTest(case=label, mode='measured_missing'), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(
+                    root,
+                    plan_extra=dict(override=override, flags=[*ORDINARY_FLAGS, *extra_flags], width_series=False),
+                    warm_config_extra=good_cfg,
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    run_cli(root, *args)
+
+        # Ordinary control (no override) rejects active switches in warm or measured batch.
+        for switch in ('reuse_workspaces', 'dynamic_slots'):
+            for target in ('warm', 'measured'):
+                with self.subTest(ordinary_switch=switch, target=target), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    kwargs = {f'{target}_config_extra': {switch: True}}
+                    args = make_scale_run(root, **kwargs)
+                    with self.assertRaisesRegex(ValueError, f'wrong switch: {switch}'):
+                        run_cli(root, *args)
+
+    def test_cli_rejects_plan_override_and_flag_conflicts(self):
+        cases = [
+            ('switch_flag_without_override', dict(plan_extra=dict(flags=[*ORDINARY_FLAGS, '--reuse-workspaces'])),
+             'unexpected --reuse-workspaces'),
+            ('dynamic_flag_without_override', dict(plan_extra=dict(flags=[*ORDINARY_FLAGS, '--dynamic-slots=true'])),
+             'unexpected --dynamic-slots'),
+            ('width_series_without_override', dict(plan_extra=dict(width_series=True)), 'width_series'),
+            ('override_missing_flag', dict(plan_extra=dict(override={'streams': 16}, flags=list(ORDINARY_FLAGS))),
+             '--resident-streams 16'),
+            ('override_wrong_flag_value',
+             dict(plan_extra=dict(override={'streams': 16}, flags=[*ORDINARY_FLAGS, '--resident-streams', '32'])),
+             '--resident-streams 16'),
+            ('override_equals_flag',
+             dict(plan_extra=dict(override={'streams': 16}, flags=[*ORDINARY_FLAGS, '--resident-streams=16'])),
+             '--resident-streams 16'),
+            ('multiple_workspace_switches',
+             dict(plan_extra=dict(override={'streams': 16}, flags=[*ORDINARY_FLAGS,
+                                  '--resident-streams', '16', '--reuse-workspaces', '--dynamic-slots'])),
+             'forbids multiple workspace switches'),
+            ('reuse_with_dynamic_flag',
+             dict(plan_extra=dict(override={'reuse_workspaces': True},
+                                  flags=[*ORDINARY_FLAGS, '--reuse-workspaces', '--dynamic-slots'])),
+             'forbids --dynamic-slots'),
+            ('override_with_soak',
+             dict(plan_extra=dict(override={'streams': 16}, soak_hours=1,
+                                  flags=[*ORDINARY_FLAGS, '--resident-streams', '16'])),
+             'soak_hours'),
+            ('non_inflight_width_series',
+             dict(plan_extra=dict(override={'streams': 16}, width_series=True,
+                                  flags=[*ORDINARY_FLAGS, '--resident-streams', '16'])),
+             'width_series'),
+            ('unsupported_override_axis', dict(plan_extra=dict(override={'bogus': 1})), 'unsupported plan override'),
+            ('multi_axis_override', dict(plan_extra=dict(override={'streams': 16, 'max_inflight': 16})),
+             'invalid plan override'),
+        ]
+        for label, kwargs, pattern in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = make_scale_run(root, **kwargs)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    run_cli(root, *args)
+                self.assertFalse((root / 'report.json').exists())
