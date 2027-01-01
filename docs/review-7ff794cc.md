@@ -74,6 +74,23 @@ Private evidence root `data/local/review-7ff794cc-20261227T040253Z` (R); `base` 
   observer files, and reproduced both pilot observer sources byte for byte.
   It does not build or run either engine. No upstream source or binary is
   published.
+- P0-05 expanded sparse check: `mark139-all1`, independently replayed as
+  `mark139-all-proof2`, completed all 139 targets, 1,112 serial chains,
+  50,093 prefix events and 13,240 Hunt checkpoints, with zero observed
+  mismatches. Both engines reported 1,237,801,853 search evaluations;
+  per-chain totals and both archived serialized outputs matched, and the
+  Rust footer sums equaled the normal engine work counters. Largest
+  equivalent-pose delta across observed events was 1.4211e-14 (the existing
+  1e-12 criterion). Counted once per proposal, the prefix and suffix marks
+  observe 31,032 of 25,415,880 proposals (0.1221%); only the prefix also
+  checks Trial and conditional Save. No claim about unobserved proposals,
+  line-search substeps, default CUDA or blind accuracy. A separate dense
+  pilot (`dense139-probe-proof2`) compared all outer events for the
+  shortest-schedule case of the preselected subset (12 atoms, one active
+  torsion): 110,880 proposals, 222,062 events, 3,227,945 evaluations per
+  engine and maximum equivalent-pose delta 1.78e-15.
+  Both archived serialized outputs still matched. This did not compare
+  every individual local-search evaluation.
 - P0-02 `R/p9-live1`: all 91 attempts completed, no missing cells. Cold only;
   10GS CPU/CUDA G0-off deltas +54.26%/+5.50% exceed the 1% overhead limit.
   Passing the harness is not passing that performance gate.
