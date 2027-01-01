@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stage_linux import (  # noqa: E402
     FIXTURE, ROOT, TARGET, TOOLCHAIN, archive, check_fixture_score, elf_info,
-    file_digest, kernel_identity, output, source_revision,
+    file_digest, kernel_identity, output,
 )
 
 from release.notices import json_bytes, third_party  # noqa: E402
@@ -23,6 +23,28 @@ from release.notices import json_bytes, third_party  # noqa: E402
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
 KERNEL_MANIFEST = ROOT / "kernels/rust-ptx/manifest.json"
 NOTICE = Path(__file__).with_name("NOTICE.txt")
+
+
+def source_state():
+    # Git walks upward, so a source export inside another worktree would
+    # inherit that parent's revision. Require this ROOT to be the top level.
+    top, revision, tree = output(
+        "git", "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}", cwd=ROOT,
+    ).splitlines()
+    if Path(top).resolve() != ROOT:
+        raise ValueError(f"Git worktree root {top} is not the source root {ROOT}; "
+                         "cannot identify the binary revision")
+    diff = subprocess.check_output(
+        ["git", "diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+         "--ignore-submodules=none", revision, "--"],
+        cwd=ROOT,
+    )
+    return {
+        "revision": revision,
+        "git_tree": tree,
+        "tracked_modified": bool(diff),
+        "tracked_diff_sha256": hashlib.sha256(diff).hexdigest(),
+    }
 
 
 def build_environment(revision, dirty, epoch, target_dir):
@@ -61,9 +83,15 @@ def build_package(out_dir, target_dir):
     if f"release: {TOOLCHAIN}" not in rustc.splitlines() or f"host: {TARGET}" not in rustc.splitlines():
         raise ValueError(f"expected pinned Rust {TOOLCHAIN} for {TARGET}")
 
-    revision = source_revision()
-    dirty = bool(output("git", "status", "--porcelain", "--untracked-files=normal"))
-    epoch_text = os.environ.get("SOURCE_DATE_EPOCH", output("git", "show", "-s", "--format=%ct"))
+    source = source_state()
+    revision = source["revision"]
+    dirty = (
+        bool(output("git", "status", "--porcelain", "--untracked-files=normal", cwd=ROOT))
+        or source["tracked_modified"]
+    )
+    epoch_text = os.environ.get(
+        "SOURCE_DATE_EPOCH", output("git", "show", "-s", "--format=%ct", revision, cwd=ROOT)
+    )
     if not re.fullmatch(r"[0-9]+", epoch_text) or int(epoch_text) > 0o77777777777:
         raise ValueError("SOURCE_DATE_EPOCH must be a non-negative ustar-compatible integer")
     epoch = int(epoch_text)
@@ -106,7 +134,10 @@ def build_package(out_dir, target_dir):
             "scope": "internal_validation_only",
             "version": version,
             "revision": revision,
+            "git_tree": source["git_tree"],
             "dirty": dirty,
+            "tracked_modified": source["tracked_modified"],
+            "tracked_diff_sha256": source["tracked_diff_sha256"],
             "rustc": rustc,
             "cargo": output(*CARGO, "--version", env=env),
             "target": TARGET,
@@ -147,6 +178,8 @@ def build_package(out_dir, target_dir):
         outer_sums = "".join(f"{file_digest(artifacts / name)}  {name}\n"
                              for name in (filename, "provenance.json"))
         (artifacts / "SHA256SUMS").write_text(outer_sums, encoding="ascii")
+        if source_state() != source:
+            raise ValueError("source HEAD, tree, or tracked diff drifted during packaging")
         artifacts.rename(out_dir)
     print(outer_sums, end="")
     for blocker in blockers:

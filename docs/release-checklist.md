@@ -174,8 +174,14 @@ second-host or driver-only GPU qualification, or remaining notice review.
 
 Before extracting the executable, smoke validation requires a known archive
 schema and a well-formed lock digest. Internal archives must carry `Cargo.lock`
-matching that digest. Versioned packages may omit the file; if present it is
-checked too. These checks establish consistency, not publisher authenticity.
+matching that digest. Versioned packages may omit the lockfile; if present it is checked too.
+New versioned receipts record the HEAD tree and hash of the tracked Git
+binary diff separately from the broader dirty flag. Packaging refuses to
+publish its local output directory if those tracked Git observations differ
+between capture and staging. This can distinguish recorded tracked edits
+from untracked-only dirtiness, but does not snapshot the source or exclude
+transient changes. Archive smoke checks the new fields when present; these
+checks establish consistency, not publisher authenticity.
 
 The [versioned package and user-level installer](install.md) extend these
 internal checks. The package reuses the ELF, kernel identity, and prepared

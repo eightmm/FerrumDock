@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import io
 import json
@@ -85,7 +86,8 @@ class PackageSourceLabel(unittest.TestCase):
         """Run build_package() on mocked commands; return its error and Cargo calls."""
         metadata = '{"packages": [{"name": "fd-cli", "version": "0"}]}'
         replies = {"rustc": f"release: {package.TOOLCHAIN}\nhost: {package.TARGET}\n",
-                   "git rev-parse": f"{top}\n{'a' * 40}", "git status": "", "git show": "1",
+                   "git rev-parse": f"{top}\n{'a' * 40}\n{'b' * 40}",
+                   "git diff": b"", "git status": "", "git show": "1",
                    "cargo +%s" % package.TOOLCHAIN: metadata}
         cargo = []
 
@@ -118,6 +120,191 @@ class PackageSourceLabel(unittest.TestCase):
 
     def test_source_root_reaches_build(self):
         self.assertIsInstance(self.build(package.ROOT)[0], BuildReached)
+
+
+class PackageProvenance(unittest.TestCase):
+    EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+    def setUp(self):
+        git_environment = {key: value for key, value in os.environ.items()
+                           if not key.startswith("GIT_")}
+        git_environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        patcher = mock.patch.dict(os.environ, git_environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self._init_repo("repo")
+
+    def _init_repo(self, name):
+        self.repo = self.scratch / name
+        self.repo.mkdir()
+        self._git("init", "--template=")
+        self._git("config", "user.name", "Test")
+        self._git("config", "user.email", "test@example.invalid")
+        self._git("config", "color.diff", "always")
+        self._git("config", "diff.external", "/bin/false")
+        self._git("config", "diff.fake.textconv", "/bin/false")
+        (self.repo / ".gitattributes").write_text("*.txt diff=fake\n", encoding="utf-8")
+        (self.repo / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+        (self.repo / "tracked.txt").write_text("baseline\n", encoding="utf-8")
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\x02\x03")
+        self._git("add", ".gitattributes", "Cargo.lock", "tracked.txt", "blob.bin")
+        self._git("commit", "-m", "initial")
+        self.head, self.tree = self._git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+
+    def _git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+
+    def _run_package(self, out_dir, *, on_build=None):
+        target_dir = self.scratch / f"target-{out_dir.name}"
+        real_check_output = subprocess.check_output
+        real_run = subprocess.run
+        recorded_env = {}
+        metadata = json.dumps({"packages": [{"name": "fd-cli", "version": "0.1.0"}]})
+
+        def fake_check_output(args, *, cwd=None, env=None, text=False, **kwargs):
+            if args[0] == "git":
+                return real_check_output(args, cwd=cwd, env=env, text=text, **kwargs)
+            if args[0] == "rustc":
+                return f"release: {package.TOOLCHAIN}\nhost: {package.TARGET}\n"
+            if args[0] == "cargo":
+                if "metadata" in args:
+                    return metadata
+                return f"cargo {package.TOOLCHAIN}\n"
+            if Path(args[0]).name == "ferrumdock":
+                identity = (
+                    f"build_revision = {recorded_env['FD_BUILD_REVISION']}\n"
+                    f"build_dirty = {recorded_env['FD_PACKAGE_DIRTY']}\n"
+                )
+                if args[1] == "--version":
+                    return f"ferrumdock 0.1.0 \n{identity}"
+                if args[1] == "status":
+                    return identity
+                if args[1] == "doctor":
+                    return json.dumps({
+                        "ptx": {"sha256": "p" * 64},
+                        "source_revision": recorded_env["FD_BUILD_REVISION"],
+                        "discovery": "not_probed",
+                    })
+                if args[1] == "score-complex":
+                    return "reported_score = -5.0\n"
+            raise AssertionError(f"unexpected check_output: {args}")
+
+        def fake_run(args, *, cwd=None, env=None, check=False, **kwargs):
+            if args[0] == "cargo" and "build" in args:
+                recorded_env.update(env)
+                binary = target_dir / package.TARGET / "release/ferrumdock"
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(b"\x7fELFstub-binary")
+                if on_build is not None:
+                    on_build()
+                return subprocess.CompletedProcess(args, 0)
+            if args[0] == "strip":
+                out_path = Path(args[args.index("-o") + 1])
+                in_path = Path(args[-1])
+                out_path.write_bytes(in_path.read_bytes())
+                return subprocess.CompletedProcess(args, 0)
+            return real_run(args, cwd=cwd, env=env, check=check, **kwargs)
+
+        linkage = {"needed": ["libc.so.6"], "glibc_symbol_versions": ["2.17"]}
+        with mock.patch.object(package, "ROOT", self.repo.resolve()), \
+                mock.patch.object(subprocess, "check_output", fake_check_output), \
+                mock.patch.object(subprocess, "run", fake_run), \
+                mock.patch.object(package, "third_party", return_value=({}, [])), \
+                mock.patch.object(package, "kernel_identity", return_value=("s" * 64, "p" * 64)), \
+                mock.patch.object(package, "elf_info", return_value=linkage), \
+                mock.patch.object(package, "check_fixture_score"), \
+                mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000000"}), \
+                mock.patch("platform.system", return_value="Linux"), \
+                mock.patch("platform.machine", return_value="x86_64"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            package.build_package(out_dir, target_dir)
+
+    def test_clean_and_untracked_only_share_stable_tree_and_diff_digest(self):
+        clean_out = self.scratch / "out-clean"
+        self._run_package(clean_out)
+        clean_prov = json.loads((clean_out / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(clean_prov["schema"], "fd-linux-package-v1")
+        self.assertEqual(clean_prov["revision"], self.head)
+        self.assertEqual(clean_prov["git_tree"], self.tree)
+        self.assertIs(clean_prov["dirty"], False)
+        self.assertIs(clean_prov["tracked_modified"], False)
+        self.assertEqual(clean_prov["tracked_diff_sha256"], self.EMPTY_SHA256)
+
+        untracked = self.repo / "user_untracked.txt"
+        untracked.write_text("keep me\n", encoding="utf-8")
+        untracked_out = self.scratch / "out-untracked"
+        self._run_package(untracked_out)
+        untracked_prov = json.loads((untracked_out / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(untracked_prov["revision"], self.head)
+        self.assertEqual(untracked_prov["git_tree"], self.tree)
+        self.assertIs(untracked_prov["dirty"], True)
+        self.assertIs(untracked_prov["tracked_modified"], False)
+        self.assertEqual(untracked_prov["tracked_diff_sha256"], self.EMPTY_SHA256)
+        self.assertEqual(untracked.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_tracked_edits_produce_distinct_digests_without_raw_diff(self):
+        (self.repo / "tracked.txt").write_text("tracked-edit-alpha\n", encoding="utf-8")
+        out_a = self.scratch / "out-edit-a"
+        self._run_package(out_a)
+        prov_a = json.loads((out_a / "provenance.json").read_text(encoding="utf-8"))
+
+        (self.repo / "tracked.txt").write_text("tracked-edit-beta\n", encoding="utf-8")
+        out_b = self.scratch / "out-edit-b"
+        self._run_package(out_b)
+        prov_b = json.loads((out_b / "provenance.json").read_text(encoding="utf-8"))
+
+        (self.repo / "blob.bin").write_bytes(b"\x00\xff\xfe\x03")
+        out_bin = self.scratch / "out-edit-bin"
+        self._run_package(out_bin)
+        prov_bin = json.loads((out_bin / "provenance.json").read_text(encoding="utf-8"))
+
+        for prov in (prov_a, prov_b, prov_bin):
+            self.assertEqual(prov["revision"], self.head)
+            self.assertEqual(prov["git_tree"], self.tree)
+            self.assertIs(prov["dirty"], True)
+            self.assertIs(prov["tracked_modified"], True)
+            self.assertRegex(prov["tracked_diff_sha256"], r"^[0-9a-f]{64}$")
+
+        digests = {
+            self.EMPTY_SHA256,
+            prov_a["tracked_diff_sha256"],
+            prov_b["tracked_diff_sha256"],
+            prov_bin["tracked_diff_sha256"],
+        }
+        self.assertEqual(len(digests), 4)
+
+        archive_path = out_a / "ferrumdock-0.1.0-x86_64-linux-gnu.tar.gz"
+        with tarfile.open(archive_path, "r:gz") as tar:
+            for member in tar.getmembers():
+                content = tar.extractfile(member).read()
+                self.assertNotIn(b"tracked-edit-alpha", content)
+                self.assertNotIn(b"diff --git", content)
+            archived_prov = json.loads(tar.extractfile("provenance.json").read().decode("utf-8"))
+        self.assertEqual(archived_prov, prov_a)
+
+    def test_drift_during_build_fails_without_publishing_output(self):
+        cases = [
+            ("tracked_edit", lambda: (self.repo / "tracked.txt").write_text("drifted\n", encoding="utf-8")),
+            ("head_only", lambda: self._git("commit", "--allow-empty", "-m", "head-drift")),
+            ("head_and_tree", self._commit_drift),
+        ]
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                self._init_repo(f"repo-{label}")
+                parent = self.scratch / f"drift-{label}"
+                out_dir = parent / "published"
+                with self.assertRaisesRegex(ValueError, "drifted during packaging"):
+                    self._run_package(out_dir, on_build=mutate)
+                self.assertFalse(out_dir.exists())
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def _commit_drift(self):
+        (self.repo / "tracked.txt").write_text("new-commit\n", encoding="utf-8")
+        self._git("add", "tracked.txt")
+        self._git("commit", "-m", "drift")
 
 
 class SmokeArchiveKernelConsistency(unittest.TestCase):
@@ -193,6 +380,33 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
                     manifest = smoke_linux_archive.prepare(archive, root)
                 self.assertEqual(manifest["ptx_sha256"], expected["ptx_sha256"])
                 self.assertEqual(manifest["kernel_source_sha256"], expected["kernel_source_sha256"])
+
+    def test_prepare_checks_optional_versioned_git_receipt(self):
+        base = {"schema": "fd-linux-package-v1", "lock_sha256": "d" * 64,
+                "git_tree": "f" * 40, "dirty": True, "tracked_modified": False,
+                "tracked_diff_sha256": hashlib.sha256(b"").hexdigest()}
+        cases = (
+            ({}, None),
+            ({"git_tree": "f" * 64}, "Git source receipt"),
+            ({"tracked_modified": 0}, "Git source receipt"),
+            ({"tracked_modified": True, "dirty": False}, "Git source receipt"),
+            ({"tracked_diff_sha256": None}, "provenance.json tracked_diff_sha256"),
+            ({"tracked_diff_sha256": "1" * 64}, "disagrees with tracked_modified"),
+            ({"tracked_modified": True}, "disagrees with tracked_modified"),
+        )
+        for changes, error in cases:
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch) / "root"
+                root.mkdir()
+                archive = Path(scratch) / "archive.tar.gz"
+                expected = self.build_archive(archive, provenance_overrides={**base, **changes})
+                with mock.patch.object(subprocess, "check_output", return_value="") as ldd:
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            smoke_linux_archive.prepare(archive, root)
+                        ldd.assert_not_called()
+                    else:
+                        self.assertEqual(smoke_linux_archive.prepare(archive, root), expected)
 
     def test_prepare_accepts_staged_lock_matching_provenance(self):
         with tempfile.TemporaryDirectory() as scratch:

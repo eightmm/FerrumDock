@@ -106,6 +106,20 @@ def prepare(archive, root):
         schema = manifest.get("schema")
         if schema not in ("fd-linux-internal-stage-v1", "fd-linux-package-v1"):
             raise ValueError("unsupported provenance.json schema")
+        if schema == "fd-linux-package-v1" and any(
+                key in manifest for key in ("git_tree", "tracked_modified", "tracked_diff_sha256")):
+            revision = manifest.get("revision")
+            tree = manifest.get("git_tree")
+            modified = manifest.get("tracked_modified")
+            dirty = manifest.get("dirty")
+            if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision)
+                    or not isinstance(tree, str) or len(tree) != len(revision)
+                    or not re.fullmatch(r"[0-9a-f]+", tree)
+                    or type(modified) is not bool or type(dirty) is not bool or (modified and not dirty)):
+                raise ValueError("inconsistent versioned-package Git source receipt")
+            diff = _sha256_hex(manifest.get("tracked_diff_sha256"), "provenance.json tracked_diff_sha256")
+            if modified != (diff != hashlib.sha256(b"").hexdigest()):
+                raise ValueError("tracked diff digest disagrees with tracked_modified")
         lock_sha = _sha256_hex(manifest.get("lock_sha256"), "provenance.json lock_sha256")
         if schema == "fd-linux-internal-stage-v1" and "Cargo.lock" not in digests:
             raise ValueError("missing archive members: Cargo.lock")
