@@ -286,6 +286,14 @@ all initialized with exactly one evaluation. These are separate launches,
 not trajectory checkpoints. Neither sweep reproduced the earlier variation;
 this does not attribute it to workspace reuse or rule out atomic variation.
 
+`sessions-jan1` stopped mid-probe at the 20-second timeout. With a
+100-second per-process limit, `sessions-jan2` completed all six orders
+of the three existing binaries (18 processes). `session-proof2` found
+zero differences in 2,019,528 slots per mapping versus each mapping's
+original reference (width one or the homogeneous width-1,024 cap control).
+These are repeated clones, not independent samples. The earlier 207 atomic
+differences remain unexplained.
+
 `shared-cross1` exported the actual per-warp shared coordinates and atom
 gradients with diagnostic PTX `d07caf52e5bf`, not the unused global scratch.
 Four fixtures, seeds 32–63, 32 chains, 12 repeats, first evaluation only.
@@ -1122,6 +1130,37 @@ already synced spans; these counts need not match. The records do not
 identify the four groups. Prior-attempt lock acquisition took a median
 257 ms per 1k run (0.93% of wall). This includes uncontended calls and
 cannot be subtracted from wall time. No lock or sync was removed here.
+
+The checkpoint span regression now exercises the boundary explicitly:
+append A and B, seal them separately with one sync, append C and require
+a second sync. It checks the recorded digests, pending spans and actual
+checkpoint bytes with and without empirical pool output.
+
+`final-recovery1-cpu` replayed the 768-task CPU protocol with the
+`f6bdb55c` release executable and the stricter recovery checks. Clean,
+SIGKILL restart and file-limit recovery each completed 768 tasks, stored
+2,304 poses and reported 3,222,051 evaluations. Restart reused four
+commits and retried seven open intents; file-limit recovery reused one
+and retried eight. Nine negative probes passed. Selected task fields,
+logical DB signatures and effort matched `01ec7f71` in all three arms;
+the clean and resumed physical row order differed. This is not a GPU
+retry or power-loss test.
+
+`payload100-1` independently decoded the ten measured 100k databases
+(radial AB/BA, joint guard AB/BA and full exponential AB). All ten used
+the same roster, not a million unique ligands. Each SDF, PDBQT and TSV
+field was rehashed against its artifact metadata; 21,292,948,020 bytes
+were checked across one million rows. Per-ID hashes of those fields,
+best-score FP64 bits, evaluation counts and canonical effort and pose
+records matched across runs. The combined logical digest was
+`e6da52b04d0cc807375cba1aaf435292dba513f5336949825cb1f69254e8a2fc`.
+This covers **three stored modes** per row, not the six unstored modes,
+full search trajectories or independent redocking accuracy.
+
+The same payload checks passed within each smaller scale: 120 measured
+1k DBs and 20 measured 10k DBs (`payload1000-jan1`, `payload10000-jan1`).
+Together the three checks cover 150 DBs and 1,320,000 rows across 75
+pairs. Warmups and pilots are excluded.
 
 ### Fresh screens versus recovery evidence
 

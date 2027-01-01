@@ -1869,6 +1869,15 @@ mod tests {
             let path = dir.join("checkpoint");
             lock(&db).unwrap().checkpoint = Some(File::create(&path).unwrap());
             let mut expected = Vec::new();
+            let profile = super::super::RecoveryProfile(Some(Default::default()));
+            let seal = |id: &str, syncs| {
+                let mut record = r#"{"status":"completed"}"#.to_owned();
+                let digest = lock(&db).unwrap().pending[id].sha256;
+                seal_group(&db, std::iter::once((id, &mut record)), &profile).unwrap();
+                let samples = profile.0.as_ref().unwrap().lock().unwrap();
+                assert_eq!(samples["checkpoint_sync"].count, syncs);
+                assert!(record.contains(&format!(r#""db_sha256":"{digest}""#)));
+            };
             for (id, size) in [("first", 256), ("larger", 384), ("short", 1)] {
                 let mut row = TaskRecord::failed(id, "search", "", Cache::None);
                 row.status = "completed";
@@ -1893,7 +1902,17 @@ mod tests {
                 assert_eq!(span.offset, start as u64);
                 assert_eq!(span.length, expected.len() - start);
                 assert_eq!(span.sha256, fd_optim::cache::sha256(&expected[start..]));
+                drop(guard);
+                // The first barrier covers both pending spans, even when their
+                // acknowledgements are handled in separate journal groups.
+                if id == "larger" {
+                    seal("first", 1);
+                    seal("larger", 1);
+                }
             }
+            // A subsequent append must make the checkpoint dirty again.
+            seal("short", 2);
+            assert!(lock(&db).unwrap().pending.is_empty());
             drop(db);
             assert_eq!(fs::read(path).unwrap(), expected);
             fs::remove_dir_all(dir).unwrap();
