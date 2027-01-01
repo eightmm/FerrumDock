@@ -14,7 +14,8 @@ import uuid
 
 from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
 from release.notices import (BYTEMUCK_LICENSE_SHA256, BYTEMUCK_VERSION,
-                             ROTAMER_DATA, ROTAMER_SUMS_SHA256)
+                             CUDA_RUST_LICENSE_SHA256, ROTAMER_DATA,
+                             ROTAMER_SUMS_SHA256)
 
 
 def _sha256_hex(value, label):
@@ -68,12 +69,13 @@ def prepare(archive, root):
             raise ValueError("archive must contain unique regular-file members")
         pinned = {f"licenses/bytemuck-{BYTEMUCK_VERSION}/{name}": digest
                   for name, digest in BYTEMUCK_LICENSE_SHA256.items()}
+        pinned["licenses/cuda-rust/LICENSE"] = CUDA_RUST_LICENSE_SHA256
         rotamer_sums = (ROTAMER_DATA / "SHA256SUMS").as_posix()
         rotamer_notices = {name: (ROTAMER_DATA / name).as_posix()
                            for name in ("LICENSE", "UPSTREAM_README.md")}
         required = {"ferrumdock", "kernel-manifest.json", "provenance.json",
                     "SHA256SUMS", "LICENSE", "THIRD_PARTY_NOTICES",
-                    "third-party-licenses.json", "licenses/cuda-rust/LICENSE", *pinned,
+                    "third-party-licenses.json", *pinned,
                     rotamer_sums, *rotamer_notices.values()}
         if required - names:
             raise ValueError(f"missing archive members: {', '.join(sorted(required - names))}")

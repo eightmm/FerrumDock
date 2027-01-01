@@ -161,6 +161,17 @@ now cross-checks embedded `status` revision and dirty flag as well as CPU
 it is not a clean stage, CI reproducibility or second-machine qualification.
 Pinned cuda-rust and device lockfile notices remain under review.
 
+`portable-main1` (2027-01-01, `57464d0f`) repeated the same local internal
+qualification with two fresh locked, offline Rust 1.100.1 target trees.
+The Linux x86-64 archives were byte-identical (6,281,647 bytes,
+`123e3dc343698d1c127c2a46fab511f22e7c40c10cb6b7b3fa57108a3c4ace4f`).
+Both driver-free Bubblewrap smokes passed prepared CPU scoring and explicit
+CUDA failure. ELF linkage was limited to libc, libm and libgcc_s; referenced
+glibc symbols reached 2.35, not a qualified minimum distribution. No tracked
+source changes; preserved untracked files kept the package dirty flag true.
+No package published; this does not satisfy clean-source reproducibility CI,
+second-host or driver-only GPU qualification, or remaining notice review.
+
 Before extracting the executable, smoke validation requires a known archive
 schema and a well-formed lock digest. Internal archives must carry `Cargo.lock`
 matching that digest. Versioned packages may omit the file; if present it is
@@ -553,7 +564,12 @@ at fixed wall time and time at matched pose quality against pinned baselines.
 - **Bundled PTX.** Finalize the applicable cuda-rust and cuda-oxide notices
   from the pinned upstream sources for the actual bundled PTX before public
   distribution. The root Apache-2.0 license covers FerrumDock-owned kernel
-  source. [Third-party notices](third-party-notices.md)
+  source; it does not settle the separate review of NVIDIA libdevice routines
+  linked into the PTX or Rust toolchain components (device core and host std).
+  Both are recorded as open packaging blockers. Archive smoke checks the
+  pinned cuda-rust root LICENSE, rejecting changed text even when an archive's
+  own checksums are regenerated. This is not publisher authentication or
+  notice clearance. [Third-party notices](third-party-notices.md)
 - **Embedded rotamer data.** The Richardson Lab Top8000 tables retain
   CC BY 4.0 and are excluded from FerrumDock's Apache-2.0 grant. Carry the
   attribution, upstream license, upstream README and input checksums in

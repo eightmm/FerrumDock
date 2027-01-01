@@ -7,4 +7,6 @@ associated upstream license and notice texts in licenses/. Public
 distribution requires the FD-013 review.
 
 CUDA execution uses the host's compatible NVIDIA driver with the embedded
-Rust PTX. The driver and CUDA Toolkit are supplied separately.
+Rust PTX. A CUDA Toolkit install is not required at runtime. The embedded
+PTX contains compiled NVIDIA CUDA libdevice routines; review their terms
+and applicable notices before public distribution.

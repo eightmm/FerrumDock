@@ -151,7 +151,7 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
             "LICENSE": b"Apache-2.0\n",
             "THIRD_PARTY_NOTICES": (stage_linux.ROOT / "THIRD_PARTY_NOTICES").read_bytes(),
             "third-party-licenses.json": b"{}\n",
-            "licenses/cuda-rust/LICENSE": b"cuda-rust\n",
+            "licenses/cuda-rust/LICENSE": (stage_linux.ROOT / notices.CUDA_RUST_LICENSE).read_bytes(),
         }
         if staged_lock is not None:
             members["Cargo.lock"] = staged_lock
@@ -225,16 +225,19 @@ class SmokeArchiveKernelConsistency(unittest.TestCase):
                         smoke_linux_archive.prepare(archive, root)
                     ldd.assert_not_called()
 
-    def test_prepare_rejects_missing_or_altered_rotamer_notices_with_valid_checksums(self):
+    def test_prepare_rejects_missing_or_altered_pinned_notices_with_valid_checksums(self):
         archives = {
             "internal": {"staged_lock": b"version = 4\n"},
             "package": {"provenance_overrides": {"schema": "fd-linux-package-v1", "lock_sha256": "d" * 64}},
         }
+        targets = ["licenses/cuda-rust/LICENSE", *(
+            (notices.ROTAMER_DATA / name).as_posix()
+            for name in ("LICENSE", "UPSTREAM_README.md", "SHA256SUMS")
+        )]
         for schema, options in archives.items():
-            for name in ("LICENSE", "UPSTREAM_README.md", "SHA256SUMS"):
-                target = (notices.ROTAMER_DATA / name).as_posix()
+            for target in targets:
                 for missing in (True, False):
-                    with self.subTest(schema=schema, name=name, missing=missing), \
+                    with self.subTest(schema=schema, target=target, missing=missing), \
                             tempfile.TemporaryDirectory() as scratch:
                         root = Path(scratch) / "root"
                         root.mkdir()

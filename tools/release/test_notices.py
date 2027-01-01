@@ -68,6 +68,8 @@ class NoticesTest(unittest.TestCase):
                       "NVIDIA/cuda-rust checkout", blockers)
         self.assertIn("isolated device lockfile: review licenses and notices of the packages in "
                       "device/fd-cuda-kernels/Cargo.lock", blockers)
+        self.assertTrue(any(reason.startswith("CUDA libdevice:") for reason in blockers))
+        self.assertTrue(any(reason.startswith("Rust toolchains:") for reason in blockers))
         self.assertEqual(json.loads(members["third-party-licenses.json"][0])["fd013_review_blockers"],
                          blockers)
 

@@ -93,6 +93,9 @@ def third_party(root, target, metadata):
         "bundled Rust PTX: review and include notices from the pinned NVIDIA/cuda-rust checkout",
         "isolated device lockfile: review licenses and notices of the packages in "
         "device/fd-cuda-kernels/Cargo.lock",
+        "CUDA libdevice: review redistribution terms and notices for routines linked into bundled PTX",
+        "Rust toolchains: review notices for the host standard library and device core "
+        "compiled into the artifacts",
     ]
     packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"]))
     for pkg in packages:
