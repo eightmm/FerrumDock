@@ -775,6 +775,19 @@ accounted for 66.31% of all evaluations below eight active torsions and
 does not show that any of that work can be skipped safely, or that other
 inputs cannot fail earlier or later in the evaluator.
 
+`invh2-live1` (host `883807d1`, RTX PRO 6000 Blackwell Max-Q) moved
+only the gradient scale reciprocal into the OPT00 evaluator's atom-loop
+preheader. All three coordinate divisions stayed rounded divisions. The
+private PTX `b4ce69eb…` matched stock `d0a2dd3a…` outside that evaluator;
+ptxas 13.2 reported no resource increases on sm_75/89/120. The earlier
+shared-helper probe changed unrelated entry bodies and was not timed.
+On four fixtures, single-stream staged ordered OPT00 (1024 × 15 × 128,
+seed 40 warm, 42/44 timed), all 20 state/effort signatures matched.
+Summed kernel medians 498.00 → 500.04 ms; paired cost **+0.475%**
+(five-block bootstrap 95% [+0.325%, +0.555%]), slower in all ten pairs.
+Init-through-finish cost +0.470%. Rejected; not a screen throughput test.
+Evidence: `invh2-proof1`. No bundled PTX change.
+
 `hshuffle1` and `hshuffle2` tested Hessian-update operand shuffles for
 up to 32 dimensions against the isolated `joint_guard` PTX (73116441…).
 CUDA 13.2 ptxas reported increased entry stack and spill stores/loads for
