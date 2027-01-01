@@ -30,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, SendError, SyncSender, TryRecvError, TrySendError,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2628,6 +2630,50 @@ fn also_failed((code, message): (u8, String), what: &str, later: &str) -> (u8, S
     }
 }
 
+/// Owner-thread helper for sending a job to the bounded output worker.
+/// When profiling stages, probes non-blockingly first and measures only the
+/// blocking `send` fallback separately from the enclosing `threaded_submit_call`.
+fn send_output_job_with<T>(
+    job: T,
+    submitted: Option<Instant>,
+    stage_profile: &mut BTreeMap<&'static str, Duration>,
+    try_send: impl FnOnce(T) -> Result<(), TrySendError<T>>,
+    send: impl FnOnce(T) -> Result<(), SendError<T>>,
+) -> Result<(), SendError<T>> {
+    let Some(submitted) = submitted else {
+        return send(job);
+    };
+    let blocked = match try_send(job) {
+        Ok(()) => None,
+        Err(TrySendError::Full(job)) => {
+            let start = Instant::now();
+            send(job)?;
+            Some(start.elapsed())
+        }
+        Err(TrySendError::Disconnected(job)) => return Err(SendError(job)),
+    };
+    if let Some(elapsed) = blocked {
+        *stage_profile.entry("threaded_submit_blocked").or_default() += elapsed;
+    }
+    *stage_profile.entry("threaded_submit_call").or_default() += submitted.elapsed();
+    Ok(())
+}
+
+fn send_output_job<T>(
+    sender: &SyncSender<T>,
+    job: T,
+    submitted: Option<Instant>,
+    stage_profile: &mut BTreeMap<&'static str, Duration>,
+) -> Result<(), SendError<T>> {
+    send_output_job_with(
+        job,
+        submitted,
+        stage_profile,
+        |job| sender.try_send(job),
+        |job| sender.send(job),
+    )
+}
+
 /// Jobs carry only owned CPU data. The one-slot queue bounds waiting output;
 /// acknowledgements are bounded by the scheduler's admitted item credits.
 struct OutputQueue {
@@ -2664,16 +2710,10 @@ impl OutputQueue {
         }
         if let Some((sender, _)) = &self.worker {
             let submitted = job.profile_submitted;
-            if sender.send(job).is_err() {
+            if send_output_job(sender, job, submitted, &mut self.stage_profile).is_err() {
                 // Never handed over, so it must never be acknowledged.
                 self.outstanding.remove(&id);
                 return Err(self.send_failed(pipeline, records, context));
-            }
-            if let Some(submitted) = submitted {
-                *self
-                    .stage_profile
-                    .entry("threaded_submit_call")
-                    .or_default() += submitted.elapsed();
             }
         } else {
             self.accept_inline(id, finish_job(job), pipeline, records, context)?;

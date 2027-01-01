@@ -906,6 +906,69 @@ stock work. At 1k, median 50.76 → 51.08 tasks/s, paired +0.64%, 8/10 wins
 (descriptive block interval +0.02% to +7.21%). The explicit launch marker,
 not the private binary's legacy `warp4` label, identifies the tested shape.
 This does not qualify a default or license a compounded speedup claim.
+`warpgeo-10k1` reversed the 1k direction: paired throughput changes
+−4.01% and −0.21%, all 40,064 measured plus warm task rows matching. Both
+late arms were far slower than the earlier pair. No 100k expansion.
+
+`pair-enqueue-live1` compared two unchanged stock one-step launches with
+separate synchronization against the same CUDA stream DAG with separate
+pinned snapshots, one config upload and one terminal synchronization.
+Both full snapshots and effort matched for four fixtures at 33 and 1,024
+chains, including warmups. Median paired host elapsed changes at 1,024
+chains were −0.05% to −0.49% across fixtures. This private driver probe
+did not run intermediate archive selection or exercise an application-level
+failure between chunks, and does not measure screen throughput. The first
+reporter rejected its own mistyped ABBA roster; the corrected offline
+replay (`pair-enqueue-proof1`) verified the frozen logs. No runtime change.
+
+`directcmp-live1` and `occmp-live1` used a digest-matched `joint_guard`
+control from host `34113a43`, with four fixtures and ten adjacent pairs per
+candidate. Median paired kernel time fell by 1.53% for `full_exp`,
+3.17% for `wide_base`, and 7.71% for `bounds3` (10/10 pairs each), with
+exact probe state and evaluation counts. Sampled arm-median SM clock was
+2,317 MHz in each comparison. For the dedicated OPT00 entry, `bounds3`
+changes only PTX launch directives to `(128,3)` (actual block width stays
+128); offline sm_120 register count rises from 128 to 168 and spill
+load/store reports fall from 1,088/404 to 428/164 bytes. These are separate
+private kernel comparisons, not screening throughput or additive gains.
+The four fixtures and synthetic boundary cases do not establish numerical
+or launch compatibility on untested devices.
+
+In the subsequent `direct-scale1` depth-8 library test (1k, ten adjacent
+pairs per candidate), both candidates matched all 20,320 result/effort
+rows per comparison, including warmups. `bounds3` fell from pooled-median
+42.26 to 39.91 tasks/s, paired −17.57% (3/10 faster); the average recorded
+per-task kernel interval was also longer. `wide_base` went from 41.83 to
+51.15 tasks/s, paired +22.11% (10/10 faster). A separate device log records
+about 71–72 GiB whole-device use for both candidates and controls during
+this shared-device run. Clock, other workload, and admission effects are
+not isolated by this result. In the earlier single-stream comparisons,
+`wide_base`'s control median was ~4% higher than the same binary in the
+other arm blocks, so those blocks do not rank the candidate bodies.
+Neither candidate is promoted; single-stream gains do not qualify launch
+bounds for concurrent screening.
+
+`occupancy-wave-live1` checked `bounds3` again without the screen scheduler:
+fixed sets of 16 tasks at widths 1/2/4/8/16, ten crossovers, all chain states
+and effort equal across widths and arms. Paired median host wave time changes
+were −7.80/−7.95/−34.94/−22.70/−3.85%; individual width-16 pairs ranged
+from −51.62% to +101.66%. Width is the number of independently enqueued
+streams, not achieved occupancy. This probe excludes queueing, archive and
+result publication, includes enqueue, transfers and decode, and ran on the
+same shared device. It does not explain the screening regression or establish
+an occupancy cliff. The companion synthetic matrix matched 3,200 rows across
+five private builds at dimensions 63–256 and 0–1,025 pairs. The original
+job's final ZIP command incorrectly treated one ZIP path as a member name;
+separate CRC checks passed for both archives.
+
+`writer-profile-live1` measured full-queue fallback on the unchanged
+one-slot writer channel with the opt-in stage profiler. In one stock-kernel
+1k run at depth 8, the owner spent 305.25 ms in successful full-queue send
+fallbacks out of 306.40 ms submitting and 22.55 s through final publication
+(1.35% of wall). All 1,000 results, 3,000 stored modes and 2,044,349,731
+reported evaluations matched the reference. This is not an estimate of a
+queue-widening speedup; the fallback can return immediately and the writer
+runs concurrently. No queue size, acknowledgement or durability change.
 
 The `ordered_pull_model` checks the `(tile, A then B, lane)` FP32 fold
 order, signed zeros, masked tails and the >1,024-pair fallback. A CPU

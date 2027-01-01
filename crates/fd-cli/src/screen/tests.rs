@@ -4961,3 +4961,209 @@ fn screen_pose_ranking_and_torsion_bank_parse_cuda_plumbing_and_journal_digests(
         assert_eq!(err.0, 2, "expected exit 2 for {bad:?}, got {err:?}");
     }
 }
+
+#[test]
+fn send_output_job_profiles_immediate_full_and_disconnected_deterministically() {
+    // 1. Unprofiled path uses blocking send directly and leaves stage_profile untouched.
+    {
+        let (tx, rx) = sync_channel::<u32>(1);
+        let mut profile = BTreeMap::new();
+        let mut try_calls = 0usize;
+        let mut send_calls = 0usize;
+        send_output_job_with(
+            10,
+            None,
+            &mut profile,
+            |job| {
+                try_calls += 1;
+                tx.try_send(job)
+            },
+            |job| {
+                send_calls += 1;
+                tx.send(job)
+            },
+        )
+        .unwrap();
+        assert_eq!((try_calls, send_calls), (0, 1));
+        assert_eq!(rx.recv().unwrap(), 10);
+        assert!(profile.is_empty());
+
+        drop(rx);
+        let err = send_output_job(&tx, 11, None, &mut profile).unwrap_err();
+        assert_eq!(err.0, 11);
+        assert!(profile.is_empty());
+    }
+
+    // 2. Profiled immediate fast path succeeds in try_send without recording blocked time.
+    {
+        let (tx, rx) = sync_channel::<u32>(1);
+        let mut profile = BTreeMap::new();
+        let mut try_calls = 0usize;
+        let mut send_calls = 0usize;
+        send_output_job_with(
+            20,
+            Some(Instant::now()),
+            &mut profile,
+            |job| {
+                try_calls += 1;
+                tx.try_send(job)
+            },
+            |job| {
+                send_calls += 1;
+                tx.send(job)
+            },
+        )
+        .unwrap();
+        assert_eq!((try_calls, send_calls), (1, 0));
+        assert_eq!(rx.recv().unwrap(), 20);
+        assert!(profile.contains_key("threaded_submit_call"));
+        assert!(!profile.contains_key("threaded_submit_blocked"));
+    }
+
+    // 3. Profiled Full path falls back to blocking send and accumulates blocked time separately.
+    {
+        let (tx, rx) = sync_channel::<u32>(1);
+        let mut profile = BTreeMap::new();
+        for (occupied, next) in [(1, 2), (3, 4)] {
+            tx.send(occupied).unwrap();
+            let prev_blocked = profile.get("threaded_submit_blocked").copied();
+            let prev_call = profile.get("threaded_submit_call").copied();
+            let mut try_calls = 0usize;
+            let mut send_calls = 0usize;
+            send_output_job_with(
+                next,
+                Some(Instant::now()),
+                &mut profile,
+                |job| {
+                    try_calls += 1;
+                    tx.try_send(job)
+                },
+                |job| {
+                    send_calls += 1;
+                    assert_eq!(rx.recv().unwrap(), occupied);
+                    tx.send(job)
+                },
+            )
+            .unwrap();
+            assert_eq!((try_calls, send_calls), (1, 1));
+            assert_eq!(rx.recv().unwrap(), next);
+            let blocked = profile["threaded_submit_blocked"];
+            let call = profile["threaded_submit_call"];
+            assert!(blocked <= call);
+            if let Some(prev) = prev_blocked {
+                assert!(blocked >= prev);
+            }
+            if let Some(prev) = prev_call {
+                assert!(call >= prev);
+            }
+        }
+    }
+
+    // 4. Profiled Full followed by disconnect returns SendError without mutating stage_profile.
+    {
+        let (tx, rx) = sync_channel::<u32>(1);
+        tx.send(99).unwrap();
+        let mut profile = BTreeMap::new();
+        let err = send_output_job_with(
+            100,
+            Some(Instant::now()),
+            &mut profile,
+            |job| tx.try_send(job),
+            |job| {
+                drop(rx);
+                tx.send(job)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 100);
+        assert!(profile.is_empty());
+    }
+
+    // 5. Profiled immediate disconnect returns SendError without calling send or mutating profile.
+    {
+        let (tx, rx) = sync_channel::<u32>(1);
+        drop(rx);
+        let mut profile = BTreeMap::new();
+        let mut try_calls = 0usize;
+        let mut send_calls = 0usize;
+        let err = send_output_job_with(
+            30,
+            Some(Instant::now()),
+            &mut profile,
+            |job| {
+                try_calls += 1;
+                tx.try_send(job)
+            },
+            |job| {
+                send_calls += 1;
+                tx.send(job)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 30);
+        assert_eq!((try_calls, send_calls), (1, 0));
+        assert!(profile.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profiled_disconnected_submit_removes_outstanding_and_drains_prefix() {
+    const CAUSE: &str = "injected profiled writer failure";
+    let _guard = journal::JOURNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = Scratch::new("fd-profiled-disconnect");
+    let (mut cfg, tasks) = journaled_wave(&tmp.0, 3, false);
+    cfg.profile_stages = true;
+    let (mut pipe, writes) = writing_wave(&cfg, &tasks);
+    let view = TaskView::whole(&tasks);
+    let jobs: Vec<_> = writes
+        .into_iter()
+        .map(|a| {
+            let mut job = wave_job(&cfg, &tasks, a);
+            job.profile_submitted = Some(Instant::now());
+            job
+        })
+        .collect();
+    screen_journal::observe(
+        &cfg,
+        tasks
+            .iter()
+            .zip(jobs.iter().map(|job| job.run.total_evaluations())),
+    )
+    .unwrap();
+    let mut jobs = jobs.into_iter();
+    let mut records: Vec<Option<TaskRecord>> = (0..3).map(|_| None).collect();
+    let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
+    let (acks_tx, acks_rx) = channel::<WorkerReply>();
+    let mut queue = OutputQueue::new(Some((jobs_tx, acks_rx)));
+
+    // First job succeeds and queues its ack.
+    queue
+        .submit(jobs.next().unwrap(), &mut pipe, &mut records, (&cfg, view))
+        .unwrap();
+    let ack = finish_job(jobs_rx.recv().unwrap()).unwrap();
+    acks_tx.send(Ok(ack)).unwrap();
+
+    // Second job is accepted by the worker, which then fails and drops jobs_rx.
+    queue
+        .submit(jobs.next().unwrap(), &mut pipe, &mut records, (&cfg, view))
+        .unwrap();
+    let _failed = jobs_rx.recv().unwrap();
+    acks_tx.send(Err((9, CAUSE.to_owned()))).unwrap();
+    drop(jobs_rx);
+
+    // Third profiled submit hits TrySendError::Disconnected, removes TaskId(2)
+    // from outstanding, drains the ready prefix (TaskId(0)), and returns CAUSE.
+    let error = queue
+        .submit(jobs.next().unwrap(), &mut pipe, &mut records, (&cfg, view))
+        .unwrap_err();
+    assert_eq!(error, (9, CAUSE.to_owned()));
+    assert!(!queue.outstanding.contains_key(&TaskId(2)));
+    assert_eq!(queue.len(), 1);
+    assert!(records[0].is_some() && records[1].is_none() && records[2].is_none());
+    assert_eq!(pipe.resources().output_items, 2);
+    assert!(queue.stage_profile.contains_key("threaded_submit_call"));
+    assert!(!queue.stage_profile.contains_key("threaded_submit_blocked"));
+}

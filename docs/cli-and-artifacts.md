@@ -441,8 +441,12 @@ overlaps those intervals: first permanently vacated slot to wave drain.
 `resident_between_calls` measures the host gap between adjacent pooled calls
 within the same worker loop, excluding first and last edges.
 `threaded_submit_call` spans job submission through return from the channel
-send, including any blocking. `output_submit_to_writer_start` starts at the
-same submission timestamp and ends when the writer begins handling that job.
+send, including any blocking. `threaded_submit_blocked` is the subset spent
+in successful blocking sends after a nonblocking attempt saw a full queue;
+it is absent if none occurred. The queue can clear before the blocking send
+begins, so this is fallback-call time, not a direct measurement of writer work.
+`output_submit_to_writer_start` starts at the same submission timestamp and
+ends when the writer begins handling that job.
 `writer_finish_to_ack` sums each finished job's wait until the owner begins
 acknowledgement; concurrent waits can add up to more than wall time.
 `writer_commit_ack` covers owner-side commit and pipeline `finish_write`,
