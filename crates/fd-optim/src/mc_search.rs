@@ -1154,7 +1154,8 @@ struct FixedChartScratch {
     free_cache: Vec<EvalCacheEntry>,
     has_best: bool,
     best_entry: EvalCacheEntry,
-    best_grad_norm: f64,
+    best_grad: Vec<f64>,
+    best_grad_norm: Option<f64>,
 }
 
 impl Default for FixedChartScratch {
@@ -1167,7 +1168,8 @@ impl Default for FixedChartScratch {
             free_cache: Vec::new(),
             has_best: false,
             best_entry: (Vec::new(), PoseEnergy::default(), Vec::new()),
-            best_grad_norm: 0.0,
+            best_grad: Vec::new(),
+            best_grad_norm: None,
         }
     }
 }
@@ -1178,7 +1180,8 @@ impl FixedChartScratch {
             self.free_cache.push(entry);
         }
         self.has_best = false;
-        self.best_grad_norm = 0.0;
+        self.best_grad.clear();
+        self.best_grad_norm = None;
     }
 }
 
@@ -1355,18 +1358,29 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
         grad[5] = g_phi.z;
         grad[6..].copy_from_slice(&scratch.trial_param_grad[6..]);
 
-        let grad_norm = grad.iter().fold(0.0_f64, |acc, v| acc.hypot(*v));
-        let replace_best = if !scratch.has_best {
+        // Only exact energy ties need the projected gradient norm. Preserve
+        // the original ordered hypot fold and keep the incumbent on equal norms.
+        let mut trial_norm = None;
+        let previous = scratch.best_entry.1.search_objective;
+        let replace_best = if !scratch.has_best || energy.search_objective < previous {
             true
+        } else if energy.search_objective == previous {
+            let incumbent_norm = *scratch
+                .best_grad_norm
+                .get_or_insert_with(|| crate::norm(&scratch.best_grad));
+            let norm = crate::norm(grad);
+            trial_norm = Some(norm);
+            norm < incumbent_norm
         } else {
-            let prev_e = scratch.best_entry.1;
-            energy.search_objective < prev_e.search_objective
-                || (energy.search_objective == prev_e.search_objective
-                    && grad_norm < scratch.best_grad_norm)
+            false
         };
         if replace_best {
             assign_eval_cache_entry(&mut scratch.best_entry, z, energy, &scratch.trial_coords);
-            scratch.best_grad_norm = grad_norm;
+            scratch.best_grad.clear();
+            if trial_norm.is_none() {
+                scratch.best_grad.extend_from_slice(grad);
+            }
+            scratch.best_grad_norm = trial_norm;
             scratch.has_best = true;
         }
         if self.cache_limit > 0 {
@@ -2637,6 +2651,89 @@ mod tests {
                 "dim {i}: numeric={num} analytic={}",
                 grad[i]
             );
+        }
+    }
+
+    #[test]
+    fn fixed_chart_best_matches_eager_norm_through_ties_and_scratch_reuse() {
+        struct Trials<'a>(&'a [(f64, f64)], usize);
+        impl PoseSearchEvaluator for Trials<'_> {
+            fn active_torsions(&self) -> usize {
+                self.1
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                let (energy, slope) = self.0[pose.translation.x as usize];
+                let mut gradient = vec![0.0; pose.dof()];
+                // Overflowing norms still compare with the same FP64 semantics.
+                // The last term exercises truncation of a reused longer buffer.
+                gradient[0] = slope;
+                gradient[pose.dof() - 1] = slope;
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        search_objective: energy,
+                        ..PoseEnergy::default()
+                    },
+                    atom_coords: vec![pose.translation],
+                    param_gradient: gradient,
+                })
+            }
+        }
+        let trials = [
+            (1.0, 0.0),
+            (-0.0, 2.0),
+            (0.0, -2.0),
+            (0.0, 1.0),
+            (0.0, 2.0),
+            (1.0, 0.0),
+            (-1.0, f64::MAX),
+            (-1.0, -f64::MAX),
+            (-1.0, f64::MIN_POSITIVE),
+            (-1.0, -0.0),
+        ];
+        for torsions in [9, 0, 3] {
+            let eval = Trials(&trials, torsions);
+            let calls = Cell::new(0);
+            let denied = Cell::new(false);
+            let obj =
+                FixedChartObjective::new(&eval, Pose::identity(torsions), 1.0, 1, &calls, &denied);
+            let mut grad = vec![0.0; obj.dimension()];
+            let mut z = grad.clone();
+            let mut best: Option<(f64, f64, usize)> = None;
+            for i in 0..trials.len() {
+                z[0] = i as f64;
+                let energy = obj.evaluate(&z, &mut grad).unwrap();
+                let norm = grad.iter().fold(0.0_f64, |n, x| n.hypot(*x));
+                if best.is_none_or(|(e, n, _)| energy < e || (energy == e && norm < n)) {
+                    best = Some((energy, norm, i));
+                }
+                let guard = obj.scratch.borrow();
+                let scratch = guard.get();
+                let (energy, _, best_index) = best.unwrap();
+                assert_eq!(scratch.best_entry.0[0], best_index as f64);
+                assert_eq!(
+                    scratch.best_entry.1.search_objective.to_bits(),
+                    energy.to_bits()
+                );
+                assert_eq!(
+                    scratch.best_entry.2,
+                    vec![Vec3::new(best_index as f64, 0.0, 0.0)]
+                );
+                assert_eq!(scratch.eval_cache.len(), 1);
+                if matches!(i, 0 | 1 | 6) {
+                    assert!(scratch.best_grad_norm.is_none());
+                    assert_eq!(scratch.best_grad, grad);
+                } else {
+                    assert_eq!(
+                        scratch.best_grad_norm.unwrap().to_bits(),
+                        best.unwrap().1.to_bits()
+                    );
+                }
+            }
+            assert_eq!(calls.get(), trials.len());
+            assert!(!denied.get());
         }
     }
 
