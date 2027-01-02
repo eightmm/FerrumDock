@@ -1280,6 +1280,22 @@ canonical task IDs or implemented capabilities.
 | FD-009.03 | .02 | Separate line-search/cautious-update comparison | Pin the reproduced method; do not label a partial implementation RILC-BFGS without its full contract. **Partial:** `opt02` measured as one combined variant, not separated |
 | FD-009.04 | .01 | ADADELTA comparison and promotion decision | Same prepared starts/profile; equal-time/equal-quality outcomes; retain baseline when no measured advantage exists. **Done at default parameters:** baseline retained, no re-tuning performed |
 
+**CPU fixed-chart tie selection (2027-01-03):** `f7c8e256` defers the
+ordered FP64 gradient norm used for exact objective ties. It does not change
+optimizer stopping norms, score ordering, or which tied pose is retained.
+Against `224c9bb3`, Rust 1.100.1 on one pinned i5-14600KF logical CPU ran
+five ABBA/BAAB blocks (ten pairs) on 10GS, 1HSG, 1STP and 3PTB with seeds
+42–44, Vina/MC `opt00`, 12 chains × 24 proposals, local cap 128 and nine modes.
+The 40 task pairs matched all saved artifacts and per-task work
+(1,246,866 evaluations and 360 poses per arm); a separate four-task `opt03`
+check matched 153,600 evaluations and 36 poses per arm. Mean search-stage time
+was 589.65 → 581.21 ms/task; paired median reduction 1.60%
+(whole-block bootstrap 95% interval 1.40–1.73%, 9/10 faster). CLI wall was
+1,238.58 → 1,232.12 ms/task; paired reduction 0.51% (−0.01% to +1.03%),
+which meets the −2% non-regression gate but does not establish a wall speedup.
+This is a single-host, single-thread CPU result, not CUDA or an independent
+accuracy comparison.
+
 **T09 staged MC allocation (WS19)** is deferred. Qualify a single initialization
 policy on development and holdout data, then evaluate one bounded allocation
 policy with matched work and static MC parity. The prototype is test-only.
